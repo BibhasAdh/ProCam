@@ -1,0 +1,66 @@
+name: ProCam
+
+options:
+  bundleIdPrefix: com.procam
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    TARGETED_DEVICE_FAMILY: "1"
+
+targets:
+  ProCam:
+    type: application
+    platform: iOS
+    sources:
+      - path: ProCam
+    info:
+      path: ProCam/Info.plist
+      properties:
+        CFBundleDisplayName: ProCam
+        CFBundleShortVersionString: "$(MARKETING_VERSION)"
+        CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSCameraUsageDescription: "ProCam needs the camera to take photos."
+        NSPhotoLibraryAddUsageDescription: "ProCam saves the photos you take to your library."
+        NSMotionUsageDescription: "ProCam uses motion data for the horizon level."
+        ITSAppUsesNonExemptEncryption: false
+        LSApplicationQueriesSchemes:
+          - photos-redirect
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.procam.app
+        PRODUCT_NAME: ProCam
+
+  ProCamTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: ProCamTests
+    dependencies:
+      - target: ProCam
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.procam.app.tests
+
+schemes:
+  ProCam:
+    build:
+      targets:
+        ProCam: all
+        ProCamTests: [test]
+    test:
+      config: Debug
+      targets:
+        - ProCamTests
