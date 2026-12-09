@@ -16,7 +16,34 @@ struct DeviceCapabilitiesTests {
     }
 
     @Test func rawWithoutProRAW() {
-        #expect(caps(bayer: true, proRaw: false).availableFormats == [.heif, .jpeg, .raw, .rawHeif])
+        #expect(caps(bayer: true, proRaw: false).availableFormats == [.heif, .jpeg, .raw, .rawHeif, .natural, .naturalRaw])
+    }
+
+    @Test func naturalNeedsBayerRAW() {
+        #expect(caps(bayer: false, proRaw: false).effectiveFormat(for: .natural) == .heif)
+        #expect(caps(bayer: false, proRaw: false).effectiveFormat(for: .naturalRaw) == .heif)
+        #expect(caps(bayer: true, proRaw: false).effectiveFormat(for: .naturalRaw) == .naturalRaw)
+        #expect(PhotoFormat.natural.rawKind == .bayer)
+        #expect(PhotoFormat.natural.processedCodec == nil)
+        #expect(PhotoFormat.naturalRaw.isNatural)
+        #expect(!PhotoFormat.rawHeif.isNatural)
+    }
+
+    @Test func sensorCropOptionIsAddedAfterWide() {
+        let lenses = [LensInfo(lens: .ultraWide, factor: 0.5), LensInfo(lens: .wide, factor: 1), LensInfo(lens: .telephoto, factor: 5)]
+        let result = LensCatalog.withSensorCrop(lenses, wideSupportsCrop: true)
+        #expect(result.map(\.label) == [".5", "1", "2", "5"])
+        #expect(result[2].lens == .wide)
+        #expect(result[2].zoom == 2)
+        #expect(result[2].isSensorCrop)
+        #expect(Set(result.map(\.id)).count == result.count)
+    }
+
+    @Test func sensorCropSkippedWhenUnsupportedOrPhysical2x() {
+        let lenses = [LensInfo(lens: .wide, factor: 1), LensInfo(lens: .telephoto, factor: 2)]
+        #expect(LensCatalog.withSensorCrop(lenses, wideSupportsCrop: true) == lenses)
+        let base = [LensInfo(lens: .ultraWide, factor: 0.5), LensInfo(lens: .wide, factor: 1)]
+        #expect(LensCatalog.withSensorCrop(base, wideSupportsCrop: false) == base)
     }
 
     @Test func proModelOffersEveryFormat() {

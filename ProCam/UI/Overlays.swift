@@ -1,9 +1,11 @@
 import SwiftUI
 
 struct GridOverlay: View {
+    @Environment(\.theme) private var theme
     let style: GridStyle
 
     var body: some View {
+        let lineColor = theme.overlayLine
         Canvas { context, size in
             var path = Path()
             func vertical(_ fraction: CGFloat) {
@@ -33,7 +35,7 @@ struct GridOverlay: View {
                 path.move(to: CGPoint(x: center.x, y: center.y - 12))
                 path.addLine(to: CGPoint(x: center.x, y: center.y + 12))
             }
-            context.stroke(path, with: .color(.white.opacity(0.45)), lineWidth: 0.5)
+            context.stroke(path, with: .color(lineColor), lineWidth: 0.5)
         }
     }
 }
@@ -41,6 +43,7 @@ struct GridOverlay: View {
 /// Artificial horizon. The long line stays parallel to the real horizon and turns green
 /// within 1° of level. The short marks show the screen's own axis.
 struct LevelOverlay: View {
+    @Environment(\.theme) private var theme
     let roll: Double
 
     var body: some View {
@@ -53,11 +56,11 @@ struct LevelOverlay: View {
                 Rectangle().frame(width: 18, height: 1)
                 Rectangle().frame(width: 18, height: 1)
             }
-            .foregroundStyle(Color.white.opacity(0.6))
+            .foregroundStyle(theme.foreground.opacity(0.6))
             .rotationEffect(.radians(-snapped))
 
             Rectangle()
-                .fill(isLevel ? Color.green : Color.white.opacity(0.85))
+                .fill(isLevel ? theme.positive : theme.foreground.opacity(0.85))
                 .frame(width: 110, height: isLevel ? 2 : 1)
                 .rotationEffect(.radians(-roll))
         }
@@ -66,19 +69,20 @@ struct LevelOverlay: View {
 }
 
 struct FocusReticle: View {
+    @Environment(\.theme) private var theme
     let locked: Bool
 
     var body: some View {
         RoundedRectangle(cornerRadius: 3)
-            .stroke(Color.yellow, lineWidth: 1.5)
+            .stroke(theme.accent, lineWidth: 1.5)
             .frame(width: 72, height: 72)
             .overlay(alignment: .top) {
                 if locked {
                     Text("AE/AF LOCK")
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundStyle(.black)
+                        .foregroundStyle(theme.onAccent)
                         .padding(.horizontal, 4)
-                        .background(Color.yellow)
+                        .background(theme.accent)
                         .offset(y: -14)
                 }
             }

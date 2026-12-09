@@ -65,6 +65,10 @@ final class CameraEngine: NSObject, @unchecked Sendable {
     private var inFlight: [Int64: PhotoCaptureProcessor] = [:]
     private var pollTimer: DispatchSourceTimer?
     private var lastState = DeviceState()
+    private var priorityPending = false
+    private var priorityCooldown = 0
+    private var pendingTicks = 0
+    private var smoothedOffset: Float?
 
     private var stateHandler: StateHandler?
     private var capabilitiesHandler: CapabilitiesHandler?
@@ -203,7 +207,11 @@ final class CameraEngine: NSObject, @unchecked Sendable {
                 return
             }
             let format = self.makeCapabilities(for: device).effectiveFormat(for: self.settings.photoFormat)
-            let photoSettings = PhotoSettingsFactory.make(settings: self.settings, format: format, output: self.photoOutput)
+            let zoom = device.videoZoomFactor
+            let dimensions = self.sensorCropDimensions(for: device, zoom: zoom)
+            if dimensions != nil { Log.capture.info("2× sensor crop: capturing native 12 MP") }
+            let photoSettings = PhotoSettingsFactory.make(settings: self.settings, format: format,
+                                                          output: self.photoOutput, dimensions: dimensions)
             if let connection = self.photoOutput.connection(with: .video),
                connection.isVideoRotationAngleSupported(rotationAngle) {
                 connection.videoRotationAngle = rotationAngle
@@ -212,6 +220,8 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             let id = photoSettings.uniqueID
             let events = self.eventHandler
             let processor = PhotoCaptureProcessor(
+                format: format,
+                zoom: Double(zoom),
                 willCapture: {
                     if let events { Task { @MainActor in events(.willCapture) } }
                 },
@@ -224,6 +234,19 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             Log.capture.info("Capture \(id): \(format.label), quality \(self.settings.quality.label), ISO \(device.iso), \(ExposureMath.formatShutter(device.exposureDuration.seconds))")
             self.photoOutput.capturePhoto(with: photoSettings, delegate: processor)
         }
+    }
+
+    /// At the wide lens's native 2× crop, ask for the 12 MP crop read straight off the 48 MP
+    /// sensor, rather than a 48 MP image upscaled from the crop.
+    private func sensorCropDimensions(for device: AVCaptureDevice, zoom: CGFloat) -> CMVideoDimensions? {
+        guard zoom >= LensCatalog.sensorCropZoom - 0.01, zoom <= LensCatalog.sensorCropZoom + 0.3,
+              LensCatalog.isNativeCropZoom(LensCatalog.sensorCropZoom, in: device.activeFormat) else { return nil }
+        let limit = photoOutput.maxPhotoDimensions
+        let candidates = device.activeFormat.supportedMaxPhotoDimensions.filter {
+            DeviceCapabilities.megapixelBucket(width: Int($0.width), height: Int($0.height)) == 12
+                && $0.width <= limit.width && $0.height <= limit.height
+        }
+        return candidates.max { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
     }
 
     // MARK: - Session configuration
@@ -397,13 +420,28 @@ final class CameraEngine: NSObject, @unchecked Sendable {
         // Priority and manual modes use custom exposure. Bias stays at zero; the priority
         // loop applies the user's bias itself (see runPriorityLoop).
         d.setExposureTargetBias(0, completionHandler: nil)
-        let duration: CMTime = settings.shutterAuto
-            ? AVCaptureDevice.currentExposureDuration
-            : CMTime(seconds: ExposureMath.clamp(settings.shutter, minDuration, maxDuration), preferredTimescale: 1_000_000_000)
-        let iso: Float = settings.isoAuto
-            ? AVCaptureDevice.currentISO
-            : ExposureMath.clamp(settings.iso, format.minISO, format.maxISO)
-        d.setExposureModeCustom(duration: duration, iso: iso, completionHandler: nil)
+
+        // When the user sets one value, give the free value whatever keeps total exposure
+        // unchanged, in the same step. Brightness then stays put, instead of jumping and
+        // letting the loop crawl back.
+        let currentSeconds = d.exposureDuration.seconds
+        let currentISO = d.iso
+        var seconds = ExposureMath.clamp(settings.shutter, minDuration, maxDuration)
+        var iso = ExposureMath.clamp(settings.iso, format.minISO, format.maxISO)
+        switch settings.exposureMode {
+        case .shutterPriority:
+            iso = ExposureMath.clamp(ExposureMath.equivalentISO(currentISO: currentISO, currentSeconds: currentSeconds, newSeconds: seconds),
+                                     format.minISO, format.maxISO)
+        case .isoPriority:
+            seconds = ExposureMath.clamp(ExposureMath.equivalentShutter(currentSeconds: currentSeconds, currentISO: currentISO, newISO: iso),
+                                         minDuration, maxDuration)
+        case .manual, .auto:
+            break
+        }
+        beginPriorityAdjustment()
+        d.setExposureModeCustom(duration: CMTime(seconds: seconds, preferredTimescale: 1_000_000_000),
+                                iso: iso,
+                                completionHandler: priorityCompletion())
     }
 
     private func applyFocus(_ d: AVCaptureDevice) {
@@ -493,29 +531,71 @@ final class CameraEngine: NSObject, @unchecked Sendable {
     /// Shutter priority and ISO priority. iOS has no such modes, so the device runs in custom
     /// exposure and this loop adjusts the free parameter until the metered offset matches the
     /// user's EV bias.
+    ///
+    /// To avoid flicker, it smooths the meter reading, ignores errors under 1/6 EV, applies
+    /// half of each correction, and waits for one change to land on the sensor (and the meter
+    /// to catch up) before making the next.
     private func runPriorityLoop(_ d: AVCaptureDevice) {
         let mode = settings.exposureMode
-        guard mode == .shutterPriority || mode == .isoPriority,
-              !aeafLocked, d.exposureMode == .custom, !d.isAdjustingExposure,
-              let stops = ExposureMath.priorityCorrection(offset: d.exposureTargetOffset, bias: settings.evBias) else {
+        guard mode == .shutterPriority || mode == .isoPriority, !aeafLocked, d.exposureMode == .custom else {
+            smoothedOffset = nil
             return
         }
+        if priorityPending {
+            // Watchdog: if a completion handler never fires, resume after about a second.
+            pendingTicks += 1
+            if pendingTicks < 15 { return }
+            priorityPending = false
+        }
+        if d.isAdjustingExposure { return }
+        if priorityCooldown > 0 {
+            priorityCooldown -= 1
+            return
+        }
+        let raw = d.exposureTargetOffset
+        guard raw.isFinite else { return }
+        let offset = smoothedOffset.map { $0 * 0.6 + raw * 0.4 } ?? raw
+        smoothedOffset = offset
+        guard let stops = ExposureMath.priorityCorrection(offset: offset, bias: settings.evBias,
+                                                          deadband: 1.0 / 6, damping: 0.5) else { return }
+
         let format = d.activeFormat
         let factor = pow(2, Double(stops))
         withLockedDevice(d) { d in
             if mode == .shutterPriority {
                 let iso = ExposureMath.clamp(Float(Double(d.iso) * factor), format.minISO, format.maxISO)
                 guard abs(iso - d.iso) / max(d.iso, 1) > 0.01 else { return }
-                d.setExposureModeCustom(duration: AVCaptureDevice.currentExposureDuration, iso: iso, completionHandler: nil)
+                beginPriorityAdjustment()
+                d.setExposureModeCustom(duration: AVCaptureDevice.currentExposureDuration, iso: iso,
+                                        completionHandler: priorityCompletion())
             } else {
                 let current = d.exposureDuration.seconds
                 let seconds = ExposureMath.clamp(current * factor,
                                                  format.minExposureDuration.seconds,
                                                  format.maxExposureDuration.seconds)
                 guard abs(seconds - current) / max(current, 1e-6) > 0.01 else { return }
+                beginPriorityAdjustment()
                 d.setExposureModeCustom(duration: CMTime(seconds: seconds, preferredTimescale: 1_000_000_000),
                                         iso: AVCaptureDevice.currentISO,
-                                        completionHandler: nil)
+                                        completionHandler: priorityCompletion())
+            }
+        }
+    }
+
+    private func beginPriorityAdjustment() {
+        priorityPending = true
+        pendingTicks = 0
+        smoothedOffset = nil
+    }
+
+    /// Called once the new exposure is on frames coming off the sensor. Waits two more
+    /// polls (~130 ms) so the meter reflects the new exposure before the next correction.
+    private func priorityCompletion() -> @Sendable (CMTime) -> Void {
+        { [weak self] _ in
+            guard let self else { return }
+            self.queue.async {
+                self.priorityPending = false
+                self.priorityCooldown = 2
             }
         }
     }
@@ -525,7 +605,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
     private func makeCapabilities(for camera: AVCaptureDevice) -> DeviceCapabilities {
         var caps = DeviceCapabilities(device: camera, output: photoOutput, supportsControls: session.supportsControls)
         caps.activeLens = activeLens
-        caps.lensFactor = lenses.first { $0.lens == activeLens }?.factor ?? 1
+        caps.lensFactor = lenses.first { $0.lens == activeLens && !$0.isSensorCrop }?.factor ?? 1
         return caps
     }
 

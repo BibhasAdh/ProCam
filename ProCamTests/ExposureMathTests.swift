@@ -90,6 +90,16 @@ struct ExposureMathTests {
         #expect(abs(ExposureMath.priorityCorrection(offset: 2, bias: 0) ?? 0) < 2)
     }
 
+    @Test func equivalentExposureKeepsBrightness() {
+        // 1/60 at ISO 400 → 1/120 needs ISO 800.
+        #expect(abs(ExposureMath.equivalentISO(currentISO: 400, currentSeconds: 1.0 / 60, newSeconds: 1.0 / 120) - 800) < 0.01)
+        // ISO 100 at 1/50 → ISO 400 needs 1/200.
+        #expect(abs(ExposureMath.equivalentShutter(currentSeconds: 1.0 / 50, currentISO: 100, newISO: 400) - 1.0 / 200) < 1e-9)
+        // Invalid inputs leave the value unchanged.
+        #expect(ExposureMath.equivalentISO(currentISO: 400, currentSeconds: 0, newSeconds: 1) == 400)
+        #expect(ExposureMath.equivalentShutter(currentSeconds: 0.01, currentISO: 100, newISO: 0) == 0.01)
+    }
+
     @Test func clamp() {
         #expect(ExposureMath.clamp(5, 0, 3) == 3)
         #expect(ExposureMath.clamp(-1, 0, 3) == 0)

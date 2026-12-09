@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct Pill: View {
+    @Environment(\.theme) private var theme
     var title: String?
     var systemImage: String?
     var isOn = false
@@ -30,14 +31,15 @@ struct Pill: View {
             .font(.system(size: 11, weight: .semibold))
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(Capsule().fill(isOn ? Color.yellow : Color.white.opacity(0.15)))
-            .foregroundStyle(isOn ? Color.black : Color.white)
+            .background(Capsule().fill(isOn ? theme.accent : theme.pillFill))
+            .foregroundStyle(isOn ? theme.onAccent : theme.foreground)
         }
         .buttonStyle(.plain)
     }
 }
 
 struct TagBadge: View {
+    @Environment(\.theme) private var theme
     let text: String
     var highlighted = false
 
@@ -46,21 +48,22 @@ struct TagBadge: View {
             .font(.system(size: 11, weight: .bold, design: .rounded))
             .padding(.horizontal, 7)
             .padding(.vertical, 3)
-            .foregroundStyle(highlighted ? Color.yellow : Color.white)
+            .foregroundStyle(highlighted ? theme.accent : theme.foreground)
             .overlay(
                 RoundedRectangle(cornerRadius: 5)
-                    .stroke(highlighted ? Color.yellow : Color.white.opacity(0.6), lineWidth: 1)
+                    .stroke(highlighted ? theme.accent : theme.foreground.opacity(0.6), lineWidth: 1)
             )
     }
 }
 
 struct StatusToast: View {
+    @Environment(\.theme) private var theme
     let text: String
 
     var body: some View {
         Text(text)
             .font(.footnote.weight(.semibold))
-            .foregroundStyle(.white)
+            .foregroundStyle(theme.foreground)
             .padding(.horizontal, 14)
             .padding(.vertical, 7)
             .background(Capsule().fill(Color.black.opacity(0.7)))

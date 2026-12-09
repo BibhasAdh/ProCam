@@ -41,6 +41,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.procam.app
         PRODUCT_NAME: ProCam
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 
   ProCamTests:
     type: bundle.unit-test

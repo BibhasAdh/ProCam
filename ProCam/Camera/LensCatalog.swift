@@ -1,11 +1,17 @@
 @preconcurrency import AVFoundation
 
+/// One button in the lens selector: a physical lens, optionally at a fixed zoom.
+/// The 2× option on 48 MP phones is the wide lens at zoom 2, read from the middle of the sensor.
 struct LensInfo: Sendable, Equatable, Identifiable {
     let lens: Lens
     /// Field-of-view magnification relative to the main wide camera (0.5, 1, 2, 3, 5 …).
     let factor: Double
+    /// Zoom applied when this option is selected (2 for the sensor-crop option).
+    var zoom: Double = 1
 
-    var id: Lens { lens }
+    var id: String { "\(lens.rawValue)@\(zoom)" }
+
+    var isSensorCrop: Bool { zoom > 1 }
 
     var label: String {
         if factor < 1 { return String(format: ".%d", Int((factor * 10).rounded())) }
@@ -17,6 +23,8 @@ struct LensInfo: Sendable, Equatable, Identifiable {
 /// Maps lenses to physical capture devices. Pro apps use physical lenses so that manual
 /// exposure and focus stay predictable; virtual multi-camera switching comes later as an option.
 enum LensCatalog {
+    static let sensorCropZoom: CGFloat = 2
+
     static func device(for lens: Lens) -> AVCaptureDevice? {
         switch lens {
         case .ultraWide: return AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back)
@@ -26,7 +34,7 @@ enum LensCatalog {
         }
     }
 
-    /// Back lenses available on this phone, with their magnification relative to the wide camera.
+    /// Back lens options on this phone, with their magnification relative to the wide camera.
     static func discover() -> [LensInfo] {
         guard let wide = device(for: .wide) else { return [] }
         let wideFOV = Double(wide.activeFormat.videoFieldOfView)
@@ -36,7 +44,30 @@ enum LensCatalog {
             let factor = lens == .wide ? 1 : magnification(of: Double(camera.activeFormat.videoFieldOfView), relativeTo: wideFOV)
             result.append(LensInfo(lens: lens, factor: factor))
         }
+        return withSensorCrop(result, wideSupportsCrop: supportsSensorCrop(wide))
+    }
+
+    /// Adds the wide-lens 2× sensor-crop option, unless a physical lens already sits at about 2×.
+    static func withSensorCrop(_ lenses: [LensInfo], wideSupportsCrop: Bool) -> [LensInfo] {
+        guard wideSupportsCrop,
+              let wideIndex = lenses.firstIndex(where: { $0.lens == .wide && $0.zoom == 1 }),
+              !lenses.contains(where: { abs($0.factor - Double(sensorCropZoom)) < 0.3 }) else {
+            return lenses
+        }
+        var result = lenses
+        result.insert(LensInfo(lens: .wide, factor: Double(sensorCropZoom), zoom: Double(sensorCropZoom)), at: wideIndex + 1)
         return result
+    }
+
+    /// True if the 48 MP wide camera can read a full-resolution 12 MP crop from the middle of
+    /// the sensor at 2×. That's the "optical-quality" 2× of the system Camera app.
+    static func supportsSensorCrop(_ device: AVCaptureDevice) -> Bool {
+        isNativeCropZoom(sensorCropZoom, in: device.activeFormat)
+            || device.formats.contains { isNativeCropZoom(sensorCropZoom, in: $0) }
+    }
+
+    static func isNativeCropZoom(_ zoom: CGFloat, in format: AVCaptureDevice.Format) -> Bool {
+        format.secondaryNativeResolutionZoomFactors.contains { abs($0 - zoom) < 0.01 }
     }
 
     static func magnification(of fov: Double, relativeTo referenceFOV: Double) -> Double {

@@ -61,7 +61,7 @@ struct DeviceCapabilities: Sendable, Equatable {
         switch format {
         case .proRaw: return supports(.raw) ? .raw : fallbackProcessed
         case .proRawHeif: return supports(.rawHeif) ? .rawHeif : fallbackProcessed
-        case .raw, .rawHeif, .heif: return fallbackProcessed
+        case .raw, .rawHeif, .heif, .natural, .naturalRaw: return fallbackProcessed
         case .jpeg: return .jpeg
         }
     }

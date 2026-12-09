@@ -12,6 +12,7 @@ struct CameraSettingsTests {
         settings.wbMode = .manual
         settings.kelvin = 3200
         settings.grid = .golden
+        settings.naturalTone = .rich
         let data = try JSONEncoder().encode(settings)
         let decoded = try JSONDecoder().decode(CameraSettings.self, from: data)
         #expect(decoded == settings)
@@ -58,6 +59,7 @@ struct CameraSettingsTests {
         uiOnly.grid = .golden
         uiOnly.flash = .on
         uiOnly.timer = 3
+        uiOnly.naturalTone = .flat
         #expect(uiOnly.changedDomains(from: base).isEmpty)
 
         var lens = base

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct TopBar: View {
     @Environment(CameraModel.self) private var model
+    @Environment(\.theme) private var theme
 
     var body: some View {
         @Bindable var model = model
@@ -15,7 +16,7 @@ struct TopBar: View {
                     }
                 } label: {
                     Image(systemName: model.settings.flash.symbol)
-                        .foregroundStyle(model.settings.flash == .off ? Color.white : Color.yellow)
+                        .foregroundStyle(model.settings.flash == .off ? theme.foreground : theme.accent)
                         .frame(width: 28, height: 28)
                 }
                 .accessibilityLabel("Flash \(model.settings.flash.label)")
@@ -34,6 +35,10 @@ struct TopBar: View {
 
             TagBadge(text: model.settings.exposureMode.shortLabel, highlighted: model.settings.exposureMode != .auto)
 
+            if model.isSensorCropActive {
+                TagBadge(text: "12MP CROP", highlighted: true)
+            }
+
             if model.aeafLocked {
                 TagBadge(text: "AE/AF L", highlighted: true)
             }
@@ -50,7 +55,7 @@ struct TopBar: View {
                             .font(.caption.monospacedDigit().weight(.semibold))
                     }
                 }
-                .foregroundStyle(model.settings.timer > 0 ? Color.yellow : Color.white)
+                .foregroundStyle(model.settings.timer > 0 ? theme.accent : theme.foreground)
             }
             .accessibilityLabel("Self-timer")
 
@@ -79,7 +84,7 @@ struct TopBar: View {
             .accessibilityLabel("Settings")
         }
         .font(.system(size: 17, weight: .medium))
-        .foregroundStyle(.white)
+        .foregroundStyle(theme.foreground)
         .padding(.horizontal, 16)
         .frame(height: 44)
     }

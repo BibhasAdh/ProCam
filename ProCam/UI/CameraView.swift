@@ -24,6 +24,10 @@ struct CameraView: View {
             SettingsView()
                 .environment(model)
         }
+        .fullScreenCover(isPresented: $model.showReview) {
+            ReviewView()
+                .environment(model)
+        }
         .onChange(of: scenePhase) { _, phase in
             model.scenePhaseChanged(phase)
         }
@@ -34,6 +38,7 @@ struct CameraView: View {
 
 struct Viewfinder: View {
     @Environment(CameraModel.self) private var model
+    @Environment(\.theme) private var theme
     @State private var blinkOpacity = 0.0
 
     var body: some View {
@@ -67,7 +72,7 @@ struct Viewfinder: View {
             if let remaining = model.countdown {
                 Text("\(remaining)")
                     .font(.system(size: 110, weight: .thin, design: .rounded))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(theme.foreground)
                     .shadow(radius: 8)
                     .contentTransition(.numericText(countsDown: true))
                     .allowsHitTesting(false)
@@ -78,7 +83,7 @@ struct Viewfinder: View {
                     Color.black.opacity(0.75)
                     Label(message, systemImage: "pause.circle")
                         .font(.headline)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(theme.foreground)
                 }
             }
         }
@@ -101,11 +106,18 @@ struct Viewfinder: View {
         )
         // Added after the gestures, so taps and drags on these controls don't reach the viewfinder.
         .overlay(alignment: .top) {
-            if let status = model.statusMessage {
-                StatusToast(text: status)
-                    .padding(.top, 10)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+            VStack(spacing: 6) {
+                if let status = model.statusMessage {
+                    StatusToast(text: status)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
+                if model.effectiveFormat.isNatural {
+                    TagBadge(text: "NATURAL · \(model.settings.naturalTone.label.uppercased())", highlighted: true)
+                        .padding(4)
+                        .background(Capsule().fill(Color.black.opacity(0.4)))
+                }
             }
+            .padding(.top, 10)
         }
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
@@ -130,16 +142,21 @@ struct Viewfinder: View {
 
 struct BottomBar: View {
     @Environment(CameraModel.self) private var model
+    @Environment(\.theme) private var theme
     @Environment(\.openURL) private var openURL
 
     var body: some View {
         HStack {
             Button {
-                if let url = URL(string: "photos-redirect://") { openURL(url) }
+                if model.canReview {
+                    model.showReview = true
+                } else if let url = URL(string: "photos-redirect://") {
+                    openURL(url)
+                }
             } label: {
                 thumbnail
             }
-            .accessibilityLabel("Open Photos")
+            .accessibilityLabel(model.canReview ? "View last photo" : "Open Photos")
 
             Spacer()
 
@@ -155,35 +172,44 @@ struct BottomBar: View {
                 Image(systemName: "arrow.triangle.2.circlepath.camera")
                     .font(.system(size: 21, weight: .medium))
                     .frame(width: 52, height: 52)
-                    .background(Circle().fill(Color.white.opacity(0.12)))
+                    .background(Circle().fill(theme.chipFill))
             }
             .rotationEffect(model.iconRotation)
             .accessibilityLabel("Switch camera")
         }
-        .foregroundStyle(.white)
+        .foregroundStyle(theme.foreground)
         .padding(.horizontal, 28)
         .padding(.vertical, 14)
         .sensoryFeedback(.impact(weight: .medium), trigger: model.shutterBlink) { _, _ in model.settings.haptics }
     }
 
     @ViewBuilder private var thumbnail: some View {
-        if let image = model.lastThumbnail {
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: 52, height: 52)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.white.opacity(0.3), lineWidth: 1))
-                .rotationEffect(model.iconRotation)
-        } else {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.white.opacity(0.08))
-                .frame(width: 52, height: 52)
+        ZStack {
+            if let image = model.lastThumbnail {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 52, height: 52)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.foreground.opacity(0.3), lineWidth: 1))
+            } else {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(theme.chipFill)
+                    .frame(width: 52, height: 52)
+            }
+            if model.processingCount > 0 {
+                ProgressView()
+                    .tint(theme.accent)
+                    .frame(width: 52, height: 52)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.black.opacity(0.45)))
+            }
         }
+        .rotationEffect(model.iconRotation)
     }
 }
 
 struct ShutterButton: View {
+    @Environment(\.theme) private var theme
     let busy: Bool
     let timerActive: Bool
     let action: () -> Void
@@ -192,10 +218,10 @@ struct ShutterButton: View {
         Button(action: action) {
             ZStack {
                 Circle()
-                    .stroke(Color.white, lineWidth: 4)
+                    .stroke(theme.foreground, lineWidth: 4)
                     .frame(width: 76, height: 76)
                 Circle()
-                    .fill(timerActive ? Color.red : Color.white)
+                    .fill(timerActive ? Color.red : theme.foreground)
                     .frame(width: 62, height: 62)
                     .opacity(busy ? 0.6 : 1)
             }
@@ -217,28 +243,36 @@ struct ShutterPressStyle: ButtonStyle {
 
 struct LensSelector: View {
     @Environment(CameraModel.self) private var model
+    @Environment(\.theme) private var theme
 
     var body: some View {
         if model.lenses.count > 1 && !model.settings.lens.isFront {
+            let active = model.activeLensOption
             HStack(spacing: 10) {
-                ForEach(model.lenses) { info in
-                    let selected = info.lens == model.settings.lens
+                ForEach(model.lenses) { option in
+                    let selected = option.id == active?.id
                     Button {
-                        model.selectLens(info.lens)
+                        model.selectLens(option)
                     } label: {
-                        Text(selected ? model.zoomLabel : info.label)
+                        Text(selected ? model.zoomLabel : option.label)
                             .font(.system(size: selected ? 13 : 11, weight: .bold, design: .rounded))
-                            .foregroundStyle(selected ? Color.yellow : Color.white)
+                            .foregroundStyle(selected ? theme.accent : theme.foreground)
                             .frame(width: selected ? 42 : 32, height: selected ? 42 : 32)
                             .background(Circle().fill(Color.black.opacity(0.55)))
+                            .overlay(alignment: .bottom) {
+                                // Marks the 48 MP sensor-crop option.
+                                if option.isSensorCrop {
+                                    Circle().fill(theme.accent).frame(width: 4, height: 4).offset(y: 6)
+                                }
+                            }
                     }
                     .rotationEffect(model.iconRotation)
-                    .accessibilityLabel("Lens \(info.label)×")
+                    .accessibilityLabel(option.isSensorCrop ? "2× sensor crop" : "Lens \(option.label)×")
                 }
             }
             .padding(4)
             .background(Capsule().fill(Color.black.opacity(0.25)))
-            .animation(.snappy(duration: 0.2), value: model.settings.lens)
+            .animation(.snappy(duration: 0.2), value: active?.id)
         }
     }
 }

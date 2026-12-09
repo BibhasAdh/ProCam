@@ -71,6 +71,18 @@ enum ExposureMath {
         return log2(Double(aperture * aperture) / shutter) - log2(Double(iso) / 100)
     }
 
+    /// ISO that keeps total exposure unchanged when the shutter goes from `currentSeconds` to `newSeconds`.
+    static func equivalentISO(currentISO: Float, currentSeconds: Double, newSeconds: Double) -> Float {
+        guard currentISO > 0, currentSeconds > 0, newSeconds > 0 else { return currentISO }
+        return Float(Double(currentISO) * currentSeconds / newSeconds)
+    }
+
+    /// Shutter time that keeps total exposure unchanged when ISO goes from `currentISO` to `newISO`.
+    static func equivalentShutter(currentSeconds: Double, currentISO: Float, newISO: Float) -> Double {
+        guard currentSeconds > 0, currentISO > 0, newISO > 0 else { return currentSeconds }
+        return currentSeconds * Double(currentISO) / Double(newISO)
+    }
+
     /// Stops to change exposure by in a priority mode, so that the metering offset
     /// converges on the requested bias. Returns `nil` inside the dead band.
     static func priorityCorrection(offset: Float, bias: Float, deadband: Float = 1.0 / 12, damping: Float = 0.6) -> Float? {

@@ -14,6 +14,7 @@ struct ControlStrip: View {
 
 struct ControlChip: View {
     @Environment(CameraModel.self) private var model
+    @Environment(\.theme) private var theme
     let kind: ControlKind
 
     var body: some View {
@@ -22,26 +23,26 @@ struct ControlChip: View {
         VStack(spacing: 2) {
             Text(model.chipTitle(kind))
                 .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.6))
+                .foregroundStyle(theme.secondary)
             Text(model.chipValue(kind))
                 .font(.system(size: 14, weight: .semibold, design: .monospaced))
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)
-                .foregroundStyle(isAuto ? Color.white : Color.yellow)
+                .foregroundStyle(isAuto ? theme.foreground : theme.accent)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 7)
         .background(
             RoundedRectangle(cornerRadius: 9)
-                .fill(selected ? Color.yellow.opacity(0.22) : Color.white.opacity(0.08))
+                .fill(selected ? theme.selectedFill : theme.chipFill)
         )
         .overlay(alignment: .topTrailing) {
             if isAuto && kind != .ev {
                 Text("A")
                     .font(.system(size: 8, weight: .heavy))
-                    .foregroundStyle(.black)
+                    .foregroundStyle(theme.onAccent)
                     .frame(width: 11, height: 11)
-                    .background(Circle().fill(Color.white.opacity(0.85)))
+                    .background(Circle().fill(theme.foreground.opacity(0.85)))
                     .offset(x: -3, y: 3)
             }
         }
@@ -63,6 +64,7 @@ struct ControlChip: View {
 
 struct DialPanel: View {
     @Environment(CameraModel.self) private var model
+    @Environment(\.theme) private var theme
     let kind: ControlKind
 
     var body: some View {
@@ -75,7 +77,7 @@ struct DialPanel: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(RoundedRectangle(cornerRadius: 14).fill(Color.black.opacity(0.62)))
+        .background(RoundedRectangle(cornerRadius: 14).fill(theme.panelFill))
         .padding(.horizontal, 8)
         .transition(.move(edge: .bottom).combined(with: .opacity))
     }
@@ -96,7 +98,7 @@ struct DialPanel: View {
                 if model.settings.exposureMode == .manual {
                     Text("Manual exposure. EV shows the meter.")
                         .font(.caption2)
-                        .foregroundStyle(.white.opacity(0.7))
+                        .foregroundStyle(theme.secondary)
                 }
             case .whiteBalance:
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -119,7 +121,7 @@ struct DialPanel: View {
             Spacer(minLength: 0)
             Text(model.chipValue(kind))
                 .font(.system(.headline, design: .monospaced))
-                .foregroundStyle(.yellow)
+                .foregroundStyle(theme.accent)
         }
     }
 
@@ -128,7 +130,7 @@ struct DialPanel: View {
             let offset = model.deviceState.exposureOffset
             Text("METER \(ExposureMath.formatEV(offset))")
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(abs(offset) < 0.35 ? Color.green : Color.orange)
+                .foregroundStyle(abs(offset) < 0.35 ? theme.positive : theme.warning)
         }
     }
 
@@ -200,11 +202,12 @@ struct DialPanel: View {
         return HStack(spacing: 8) {
             Text("TINT")
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.7))
+                .foregroundStyle(theme.secondary)
             Slider(value: $model.tint, in: -150...150, step: 1)
-                .tint(.yellow)
+                .tint(theme.accent)
             Text("\(Int(model.settings.tint))")
                 .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(theme.foreground)
                 .frame(width: 36, alignment: .trailing)
         }
     }

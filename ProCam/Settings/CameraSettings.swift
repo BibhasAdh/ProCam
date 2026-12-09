@@ -88,6 +88,11 @@ enum ProcessedCodec: Sendable {
 
 enum PhotoFormat: String, Codable, CaseIterable, Sendable {
     case heif, jpeg, raw, rawHeif, proRaw, proRawHeif
+    /// Process Zero-style: captures Bayer RAW and develops it in-app without the iPhone's
+    /// multi-frame fusion, noise reduction, sharpening or local tone mapping. Saved as HEIF.
+    case natural
+    /// Natural HEIF plus the original DNG.
+    case naturalRaw
 
     var label: String {
         switch self {
@@ -97,22 +102,50 @@ enum PhotoFormat: String, Codable, CaseIterable, Sendable {
         case .rawHeif: return "RAW+HEIF"
         case .proRaw: return "ProRAW"
         case .proRawHeif: return "ProRAW+HEIF"
+        case .natural: return "NATURAL"
+        case .naturalRaw: return "NATURAL+RAW"
         }
     }
 
     var rawKind: RawKind {
         switch self {
         case .heif, .jpeg: return .none
-        case .raw, .rawHeif: return .bayer
+        case .raw, .rawHeif, .natural, .naturalRaw: return .bayer
         case .proRaw, .proRawHeif: return .proRaw
         }
     }
 
+    /// The codec the iPhone's own pipeline produces. Natural formats ask for RAW only;
+    /// their HEIF is developed in the app afterwards.
     var processedCodec: ProcessedCodec? {
         switch self {
         case .heif, .rawHeif, .proRawHeif: return .heif
         case .jpeg: return .jpeg
-        case .raw, .proRaw: return nil
+        case .raw, .proRaw, .natural, .naturalRaw: return nil
+        }
+    }
+
+    var isNatural: Bool { self == .natural || self == .naturalRaw }
+}
+
+/// Base tone curve used when developing Natural captures.
+enum NaturalTone: String, Codable, CaseIterable, Sendable {
+    case flat, natural, rich
+
+    var label: String {
+        switch self {
+        case .flat: return "Flat"
+        case .natural: return "Natural"
+        case .rich: return "Rich"
+        }
+    }
+
+    /// CIRAWFilter boost: 0 is linear, 1 is Apple's standard contrast curve.
+    var boost: Float {
+        switch self {
+        case .flat: return 0.35
+        case .natural: return 0.7
+        case .rich: return 1.0
         }
     }
 }
@@ -203,6 +236,7 @@ struct CameraSettings: Codable, Equatable, Sendable {
     var flash: FlashSetting = .off
     var responsiveCapture = true
     var fastCapturePrioritization = false
+    var naturalTone: NaturalTone = .natural
 
     var grid: GridStyle = .thirds
     var showLevel = true
@@ -222,7 +256,7 @@ struct CameraSettings: Codable, Equatable, Sendable {
         case lens, isoAuto, iso, shutterAuto, shutter, evBias, autoSlowestShutter
         case focusMode, lensPosition, smoothAutoFocus, focusRange
         case wbMode, kelvin, tint, zoom
-        case photoFormat, megapixels, quality, flash, responsiveCapture, fastCapturePrioritization
+        case photoFormat, megapixels, quality, flash, responsiveCapture, fastCapturePrioritization, naturalTone
         case grid, showLevel, haptics, timer
     }
 }
@@ -257,6 +291,7 @@ extension CameraSettings {
         flash = value(.flash, flash)
         responsiveCapture = value(.responsiveCapture, responsiveCapture)
         fastCapturePrioritization = value(.fastCapturePrioritization, fastCapturePrioritization)
+        naturalTone = value(.naturalTone, naturalTone)
         grid = value(.grid, grid)
         showLevel = value(.showLevel, showLevel)
         haptics = value(.haptics, haptics)

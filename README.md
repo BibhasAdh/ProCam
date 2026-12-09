@@ -7,8 +7,11 @@ A manual photo camera for iPhone (iOS 26+): SwiftUI, AVFoundation, Swift 6.
 - **Manual exposure.** ISO, shutter and EV each sit on a snapping dial with haptic ticks. The mode follows from what you set by hand: Auto, Shutter priority, ISO priority or Manual. Manual mode shows a live light meter.
 - **Focus.** AF-C, AF-S, or manual focus with a lens-position dial. Tap to focus and meter; long-press to lock AE/AF.
 - **White balance.** Auto, lock, presets, a Kelvin dial from 2000 to 10000 K, tint, and an eyedropper that sets WB from the scene.
-- **Lenses.** Ultra-wide, wide and tele where the phone has them, plus the front camera and pinch zoom.
+- **Lenses.** Ultra-wide, wide and tele where the phone has them, plus the front camera and pinch zoom. On 48 MP phones there's also a **2× sensor crop**: a native 12 MP read from the middle of the sensor, like the system Camera's 2×.
 - **Formats.** HEIF, JPEG, Bayer RAW (DNG), Apple ProRAW and RAW+HEIF pairs. Resolution goes up to 48 MP. You can choose speed or quality processing, and turn on responsive capture.
+- **Natural mode.** In the spirit of Process Zero: one RAW frame developed in-app with no multi-frame fusion, Smart HDR, noise smoothing or sharpening, then saved as HEIF. There are Flat, Natural and Rich tone curves, and an option to keep the DNG.
+- **Photo viewer.** The thumbnail opens this session's shots. Swipe between them, pinch to zoom, see exposure details, and share the full-resolution original.
+- **Themes.** Classic, Graphite, Night (all red, for dark-adapted eyes), Ocean and Amber.
 - **Shutter.** On-screen button, volume buttons, Camera Control click, AirPods stem click, or a 3 s / 10 s self-timer.
 - **Camera Control (iPhone 16 and later).** Zoom, EV and ISO sliders.
 - **Viewfinder.** Grid styles and a horizon level.

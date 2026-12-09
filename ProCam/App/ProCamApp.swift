@@ -4,11 +4,14 @@ import UIKit
 @main
 struct ProCamApp: App {
     @State private var model = CameraModel()
+    @AppStorage(AppTheme.storageKey) private var theme: AppTheme = .classic
 
     var body: some Scene {
         WindowGroup {
             ContentView()
                 .environment(model)
+                .environment(\.theme, theme)
+                .tint(theme.accent)
                 .preferredColorScheme(.dark)
         }
     }

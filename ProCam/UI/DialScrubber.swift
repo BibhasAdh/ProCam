@@ -7,6 +7,7 @@ import SwiftUI
 /// updating to a new auto value would count as the user picking it, and the control
 /// would drop out of auto.
 struct DialScrubber: View {
+    @Environment(\.theme) private var theme
     let count: Int
     let index: Int
     var majorEvery: Int = 3
@@ -77,7 +78,7 @@ struct DialScrubber: View {
         let major = isMajor(i)
         return VStack(spacing: 0) {
             Rectangle()
-                .fill(Color.white.opacity(major ? 0.95 : 0.45))
+                .fill(theme.foreground.opacity(major ? 0.95 : 0.45))
                 .frame(width: major ? 1.5 : 1, height: major ? 16 : 9)
             Spacer(minLength: 0)
         }
@@ -85,7 +86,7 @@ struct DialScrubber: View {
             if major {
                 Text(label(i))
                     .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.8))
+                    .foregroundStyle(theme.foreground.opacity(0.8))
                     .fixedSize()
             }
         }
@@ -94,10 +95,10 @@ struct DialScrubber: View {
     private var centerMarker: some View {
         VStack(spacing: 0) {
             Triangle()
-                .fill(Color.yellow)
+                .fill(theme.accent)
                 .frame(width: 8, height: 5)
             Rectangle()
-                .fill(Color.yellow)
+                .fill(theme.accent)
                 .frame(width: 2, height: 22)
             Spacer(minLength: 0)
         }

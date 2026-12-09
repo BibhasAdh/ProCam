@@ -7,12 +7,19 @@ struct CaptureOutput: @unchecked Sendable {
     let processedData: Data?
     let rawData: Data?
     let thumbnail: UIImage?
+    /// The format actually captured, after any fallback.
+    let format: PhotoFormat
+    /// Device zoom factor when the shot was taken.
+    let zoom: Double
 }
 
 // MARK: - Settings factory
 
 enum PhotoSettingsFactory {
-    static func make(settings: CameraSettings, format: PhotoFormat, output: AVCapturePhotoOutput) -> AVCapturePhotoSettings {
+    static func make(settings: CameraSettings,
+                     format: PhotoFormat,
+                     output: AVCapturePhotoOutput,
+                     dimensions: CMVideoDimensions? = nil) -> AVCapturePhotoSettings {
         let processed = processedFormat(for: format.processedCodec, output: output)
         let rawType = rawPixelFormat(for: format.rawKind, output: output)
 
@@ -28,7 +35,7 @@ enum PhotoSettingsFactory {
             photoSettings = AVCapturePhotoSettings(format: processed ?? processedFormat(for: .heif, output: output))
         }
 
-        photoSettings.maxPhotoDimensions = output.maxPhotoDimensions
+        photoSettings.maxPhotoDimensions = dimensions ?? output.maxPhotoDimensions
 
         // Bayer RAW is unprocessed, so leave its prioritization at the default.
         if rawType == nil || format.rawKind == .proRaw {
@@ -83,6 +90,8 @@ enum PhotoSettingsFactory {
 /// Gathers every image a single capture produces (RAW and processed arrive separately)
 /// and reports once the whole capture has finished.
 final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+    private let format: PhotoFormat
+    private let zoom: Double
     private let willCapture: @Sendable () -> Void
     private let completion: @Sendable (Result<CaptureOutput, Error>) -> Void
 
@@ -92,8 +101,12 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate, @unc
     private var thumbnail: UIImage?
     private var firstError: Error?
 
-    init(willCapture: @escaping @Sendable () -> Void,
+    init(format: PhotoFormat,
+         zoom: Double,
+         willCapture: @escaping @Sendable () -> Void,
          completion: @escaping @Sendable (Result<CaptureOutput, Error>) -> Void) {
+        self.format = format
+        self.zoom = zoom
         self.willCapture = willCapture
         self.completion = completion
     }
@@ -131,7 +144,8 @@ final class PhotoCaptureProcessor: NSObject, AVCapturePhotoCaptureDelegate, @unc
         } else if processedData == nil && rawData == nil {
             result = .failure(CameraEngineError.noImageData)
         } else {
-            result = .success(CaptureOutput(processedData: processedData, rawData: rawData, thumbnail: thumbnail))
+            result = .success(CaptureOutput(processedData: processedData, rawData: rawData, thumbnail: thumbnail,
+                                            format: format, zoom: zoom))
         }
         lock.unlock()
         completion(result)

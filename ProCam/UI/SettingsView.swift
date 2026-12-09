@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @Environment(CameraModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(AppTheme.storageKey) private var theme: AppTheme = .classic
 
     private let slowestShutterOptions: [Double] = [1.0 / 60, 1.0 / 30, 1.0 / 15, 1.0 / 8, 1.0 / 4, 1.0 / 2, 1]
 
@@ -37,6 +38,28 @@ struct SettingsView: View {
                          + "Processing sets how much the phone trades speed for image quality on HEIF and JPEG.")
                 }
 
+                if caps.supportsBayerRAW {
+                    Section {
+                        Picker("Tone curve", selection: $model.settings.naturalTone) {
+                            ForEach(NaturalTone.allCases, id: \.self) { tone in
+                                Text(tone.label).tag(tone)
+                            }
+                        }
+                        Button(model.settings.photoFormat.isNatural ? "Natural is on" : "Use Natural") {
+                            model.update { $0.photoFormat = .natural }
+                        }
+                        .disabled(model.settings.photoFormat.isNatural)
+                    } header: {
+                        Text("Natural mode")
+                    } footer: {
+                        Text("Natural skips the iPhone's computational processing: no multi-frame fusion, "
+                             + "Smart HDR, noise smoothing or sharpening. ProCam develops a single RAW frame "
+                             + "with a simple tone curve, and you get real grain and natural contrast. "
+                             + "Choose NATURAL+RAW in the format menu to keep the DNG too. Natural images are "
+                             + "12 MP, and the 2× option crops this frame, so shoot HEIF or ProRAW for 2×.")
+                    }
+                }
+
                 Section("Exposure") {
                     Picker("Auto: slowest shutter", selection: $model.settings.autoSlowestShutter) {
                         Text("Device default").tag(Double?.none)
@@ -54,6 +77,33 @@ struct SettingsView: View {
                         Picker("Autofocus range", selection: $model.settings.focusRange) {
                             ForEach(FocusRange.allCases, id: \.self) { range in
                                 Text(range.label).tag(range)
+                            }
+                        }
+                    }
+                }
+
+                Section("Theme") {
+                    ForEach(AppTheme.allCases) { option in
+                        Button {
+                            theme = option
+                        } label: {
+                            HStack(spacing: 12) {
+                                HStack(spacing: 3) {
+                                    ForEach(Array(option.swatch.enumerated()), id: \.offset) { _, color in
+                                        Circle().fill(color).frame(width: 14, height: 14)
+                                            .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 0.5))
+                                    }
+                                }
+                                .padding(6)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(Color.black))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(option.name).foregroundStyle(.primary)
+                                    Text(option.summary).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if option == theme {
+                                    Image(systemName: "checkmark").foregroundStyle(option.accent)
+                                }
                             }
                         }
                     }

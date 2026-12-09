@@ -32,8 +32,12 @@ final class CameraModel {
 
     var selectedControl: ControlKind?
     var showSettings = false
+    var showReview = false
 
     private(set) var lastThumbnail: UIImage?
+    /// Shots from this session, newest first, for the in-app viewer.
+    private(set) var recentCaptures: [ReviewItem] = []
+    private(set) var processingCount = 0
     private(set) var captureInFlight = 0
     private(set) var shutterBlink = 0
     private(set) var countdown: Int?
@@ -85,8 +89,11 @@ final class CameraModel {
         self.presets = store.loadPresets()
         self.cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
         self.lastBackLens = loaded.lens.isFront ? .wide : loaded.lens
+        CapturePipeline.clearReviewCache()
         connectEngine()
     }
+
+    static let maxRecentCaptures = 10
 
     func update(_ change: (inout CameraSettings) -> Void) {
         var copy = storage
@@ -228,11 +235,20 @@ final class CameraModel {
         switch result {
         case .success(let output):
             if let thumbnail = output.thumbnail { lastThumbnail = thumbnail }
+            let tone = storage.naturalTone
+            processingCount += 1
             Task { [weak self] in
+                var processingDone = false
                 do {
-                    try await PhotoLibrarySaver.save(output)
+                    // Runs off the main actor: Natural develop, viewer image, temp file.
+                    let processed = try await CapturePipeline.process(output, tone: tone)
+                    if let review = processed.review { self?.addRecent(review) }
+                    self?.processingCount -= 1
+                    processingDone = true
+                    try await PhotoLibrarySaver.save(processed.output)
                 } catch {
-                    Log.capture.error("Save failed: \(error.localizedDescription)")
+                    if !processingDone { self?.processingCount -= 1 }
+                    Log.capture.error("Capture processing/save failed: \(error.localizedDescription)")
                     self?.showStatus(error.localizedDescription)
                 }
             }
@@ -241,6 +257,18 @@ final class CameraModel {
             showStatus("Capture failed: \(error.localizedDescription)")
         }
     }
+
+    private func addRecent(_ item: ReviewItem) {
+        lastThumbnail = item.image
+        recentCaptures.insert(item, at: 0)
+        while recentCaptures.count > Self.maxRecentCaptures {
+            let evicted = recentCaptures.removeLast()
+            try? FileManager.default.removeItem(at: evicted.fileURL)
+        }
+    }
+
+    /// The thumbnail opens the in-app viewer, or the Photos app when nothing was shot yet.
+    var canReview: Bool { !recentCaptures.isEmpty }
 
     // MARK: - Viewfinder gestures
 
@@ -297,24 +325,37 @@ final class CameraModel {
 
     // MARK: - Lenses
 
-    func selectLens(_ lens: Lens) {
-        if lens == storage.lens {
-            update { $0.zoom = 1 }
-            return
-        }
+    func selectLens(_ option: LensInfo) {
+        select(lens: option.lens, zoom: option.zoom)
+    }
+
+    private func select(lens: Lens, zoom: Double) {
         if !lens.isFront { lastBackLens = lens }
         update {
             $0.lens = lens
-            $0.zoom = 1
+            $0.zoom = zoom
         }
     }
 
     func flipCamera() {
-        selectLens(storage.lens.isFront ? lastBackLens : .front)
+        select(lens: storage.lens.isFront ? lastBackLens : .front, zoom: 1)
+    }
+
+    /// The lens-selector option that matches the current lens and zoom. Zooming the wide
+    /// lens past 2× lights up the 2× sensor-crop option.
+    var activeLensOption: LensInfo? {
+        let options = lenses.filter { $0.lens == storage.lens }.sorted { $0.zoom < $1.zoom }
+        return options.last { $0.zoom <= storage.zoom + 0.01 } ?? options.first
     }
 
     var currentLensFactor: Double {
-        lenses.first { $0.lens == storage.lens }?.factor ?? 1
+        lenses.first { $0.lens == storage.lens && !$0.isSensorCrop }?.factor ?? 1
+    }
+
+    /// True when the next shot will be a native 12 MP crop from the middle of the 48 MP sensor.
+    var isSensorCropActive: Bool {
+        storage.lens == .wide && abs(storage.zoom - Double(LensCatalog.sensorCropZoom)) < 0.3
+            && lenses.contains { $0.isSensorCrop }
     }
 
     var zoomLabel: String {
