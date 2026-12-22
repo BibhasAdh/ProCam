@@ -5,6 +5,7 @@ import SwiftUI
 struct DiagnosticsView: View {
     @Environment(CameraModel.self) private var model
     @State private var entries: [LogEntry] = []
+    @State private var previousLog: String?
 
     var body: some View {
         List {
@@ -22,6 +23,25 @@ struct DiagnosticsView: View {
                 LabeledContent("White balance", value: "\(ExposureMath.formatKelvin(state.kelvin)) / tint \(Int(state.tint))")
                 LabeledContent("Zoom", value: String(format: "%.2f×", state.zoom))
                 LabeledContent("Mode", value: model.settings.exposureMode.rawValue)
+            }
+            if let previous = previousLog {
+                Section {
+                    NavigationLink("Previous session log") {
+                        ScrollView {
+                            Text(previous)
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding()
+                        }
+                        .navigationTitle("Previous session")
+                        .toolbar {
+                            ShareLink(item: previous) { Image(systemName: "square.and.arrow.up") }
+                        }
+                    }
+                } footer: {
+                    Text("The log of the last run, kept on disk. If the app crashed, the last lines show what it was doing.")
+                }
             }
             Section("Log (\(entries.count))") {
                 ForEach(entries.reversed()) { entry in
@@ -49,7 +69,10 @@ struct DiagnosticsView: View {
                 }
             }
         }
-        .onAppear { entries = LogStore.shared.snapshot() }
+        .onAppear {
+            entries = LogStore.shared.snapshot()
+            previousLog = LogStore.shared.previousSessionLog()
+        }
     }
 
     private struct InfoLine: Identifiable {
@@ -78,7 +101,11 @@ struct DiagnosticsView: View {
             ("Responsive capture", yesNo(c.supportsResponsiveCapture)),
             ("Fast capture prio.", yesNo(c.supportsFastCapturePrioritization)),
             ("Flash", yesNo(c.supportsFlash)),
-            ("Camera Control", yesNo(c.supportsCameraControl))
+            ("Camera Control", yesNo(c.supportsCameraControl)),
+            ("Max bracket", "\(c.maxBracketCount) frames"),
+            ("Live Photo", yesNo(c.supportsLivePhoto)),
+            ("Depth camera", yesNo(c.supportsDepthCapture)),
+            ("Depth active", c.depthActive ? "Yes (\(c.semanticMatteCount) mattes\(c.supportsPortraitMatte ? " + portrait" : ""))" : "No")
         ]
         return pairs.map { InfoLine(id: $0.0, value: $0.1) }
     }

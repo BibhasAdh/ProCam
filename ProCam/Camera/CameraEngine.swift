@@ -29,10 +29,11 @@ enum EngineEvent: Sendable {
 }
 
 enum CameraEngineError: LocalizedError {
-    case noCameraAvailable, cannotAddInput, cannotAddOutput, notRunning, noImageData
+    case noCameraAvailable, cannotAddInput, cannotAddOutput, notRunning, noImageData, captureRejected
 
     var errorDescription: String? {
         switch self {
+        case .captureRejected: return "This camera rejected the capture settings. See Diagnostics for details."
         case .noCameraAvailable: return "No camera is available on this device."
         case .cannotAddInput: return "The camera could not be connected."
         case .cannotAddOutput: return "The photo output could not be configured."
@@ -49,7 +50,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
     typealias StateHandler = @MainActor @Sendable (DeviceState) -> Void
     typealias CapabilitiesHandler = @MainActor @Sendable (DeviceCapabilities, [LensInfo]) -> Void
     typealias EventHandler = @MainActor @Sendable (EngineEvent) -> Void
-    typealias CaptureCompletion = @MainActor @Sendable (Result<CaptureOutput, Error>) -> Void
+    typealias CaptureCompletion = @MainActor @Sendable (Result<[CaptureOutput], Error>) -> Void
 
     let session = AVCaptureSession()
 
@@ -69,6 +70,11 @@ final class CameraEngine: NSObject, @unchecked Sendable {
     private var priorityCooldown = 0
     private var pendingTicks = 0
     private var smoothedOffset: Float?
+    /// Device zoom factor that corresponds to 1× on the current lens (see LensCatalog.zoomBase).
+    private var zoomBase: CGFloat = 1
+    private var depthAvailable = false
+    private var framingAnalyzer: FramingAnalyzer?
+    private var framingOutput: AVCaptureVideoDataOutput?
 
     private var stateHandler: StateHandler?
     private var capabilitiesHandler: CapabilitiesHandler?
@@ -146,6 +152,56 @@ final class CameraEngine: NSObject, @unchecked Sendable {
         }
     }
 
+    /// Framing Assist: streams preview frames to `analyzer`, or stops (and removes the
+    /// extra output) when it's nil.
+    func setFramingAnalyzer(_ analyzer: FramingAnalyzer?) {
+        queue.async {
+            self.framingAnalyzer = analyzer
+            guard self.isConfigured else { return }
+            self.session.beginConfiguration()
+            self.updateFramingOutput()
+            self.session.commitConfiguration()
+        }
+    }
+
+    /// Must be called inside begin/commitConfiguration. Frames arrive unrotated (sensor
+    /// orientation) and unmirrored, the same space as metadata-output rects, so the analyzer's
+    /// results map straight onto the preview layer.
+    private func updateFramingOutput() {
+        let problem = ObjCException.catching {
+            if let analyzer = self.framingAnalyzer {
+                if self.framingOutput == nil {
+                    let output = AVCaptureVideoDataOutput()
+                    output.alwaysDiscardsLateVideoFrames = true
+                    output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+                    guard self.session.canAddOutput(output) else {
+                        Log.camera.error("Framing output can't be added to this session")
+                        return
+                    }
+                    self.session.addOutput(output)
+                    self.framingOutput = output
+                }
+                guard let output = self.framingOutput else { return }
+                output.setSampleBufferDelegate(analyzer, queue: analyzer.queue)
+                if let connection = output.connection(with: .video) {
+                    if connection.isVideoRotationAngleSupported(0) { connection.videoRotationAngle = 0 }
+                    if connection.isVideoMirroringSupported {
+                        connection.automaticallyAdjustsVideoMirroring = false
+                        connection.isVideoMirrored = false
+                    }
+                }
+            } else if let output = self.framingOutput {
+                output.setSampleBufferDelegate(nil, queue: nil)
+                self.session.removeOutput(output)
+                self.framingOutput = nil
+            }
+        }
+        if let problem {
+            Log.camera.error("Framing output rejected: \(problem)")
+            emit(.error("Framing assist isn't available right now"))
+        }
+    }
+
     /// `point` is in device coordinates (0…1, landscape-right), as the preview layer converts it.
     func focusAndMeter(at point: CGPoint) {
         queue.async {
@@ -200,28 +256,85 @@ final class CameraEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    func capture(rotationAngle: CGFloat, completion: @escaping CaptureCompletion) {
+    /// `settings` is the model's current state. Capture-only options (flash, drive mode,
+    /// bracket) have no device domain and reach the engine only through here.
+    func capture(settings: CameraSettings, rotationAngle: CGFloat, metadata: CaptureMetadata,
+                 completion: @escaping CaptureCompletion) {
         queue.async {
+            self.settings = settings
             guard self.isConfigured, self.session.isRunning, let device = self.device else {
                 Task { @MainActor in completion(.failure(CameraEngineError.notRunning)) }
                 return
             }
-            let format = self.makeCapabilities(for: device).effectiveFormat(for: self.settings.photoFormat)
-            let zoom = device.videoZoomFactor
-            let dimensions = self.sensorCropDimensions(for: device, zoom: zoom)
-            if dimensions != nil { Log.capture.info("2× sensor crop: capturing native 12 MP") }
-            let photoSettings = PhotoSettingsFactory.make(settings: self.settings, format: format,
-                                                          output: self.photoOutput, dimensions: dimensions)
             if let connection = self.photoOutput.connection(with: .video),
                connection.isVideoRotationAngleSupported(rotationAngle) {
                 connection.videoRotationAngle = rotationAngle
             }
 
+            // AVFoundation raises an exception (normally fatal) for setting combinations a given
+            // phone doesn't accept. Each attempt is guarded, and a rejected request is retried
+            // with fewer extras, so a bad combination costs features, not the app.
+            let request = self.makeRequest(for: device)
+            var minimal = request.simplified()
+            minimal.bracket = .none
+            minimal.dimensions = self.dimensions(megapixels: 12, for: device)
+            minimal.label = "minimal 12 MP"
+            for attempt in [request, request.simplified(), minimal] {
+                if self.startCapture(attempt, device: device, metadata: metadata, completion: completion) { return }
+            }
+            Task { @MainActor in completion(.failure(CameraEngineError.captureRejected)) }
+        }
+    }
+
+    private func makeRequest(for device: AVCaptureDevice) -> CaptureRequest {
+        let caps = makeCapabilities(for: device)
+        let bracketing = settings.driveMode == .bracket && caps.maxBracketCount >= 2
+        let format = bracketing ? caps.bracketFormat(for: settings.photoFormat) : caps.effectiveFormat(for: settings.photoFormat)
+        var request = CaptureRequest(format: format)
+        request.dimensions = sensorCropDimensions(for: device)
+
+        if bracketing {
+            let count = min(settings.bracketCount, caps.maxBracketCount)
+            let biases = ExposureMath.bracketBiases(count: count, step: settings.bracketStep)
+            if settings.exposureMode == .auto {
+                request.bracket = .autoBiases(biases.map {
+                    ExposureMath.clamp(settings.evBias + $0, device.minExposureTargetBias, device.maxExposureTargetBias)
+                })
+            } else {
+                let deviceFormat = device.activeFormat
+                request.bracket = .manual(ExposureMath.manualBracket(
+                    baseSeconds: device.exposureDuration.seconds,
+                    baseISO: device.iso,
+                    biases: biases,
+                    shutterRange: deviceFormat.minExposureDuration.seconds...deviceFormat.maxExposureDuration.seconds,
+                    isoRange: deviceFormat.minISO...deviceFormat.maxISO))
+            }
+        } else if settings.livePhoto, caps.allowsLivePhoto(with: format), photoOutput.isLivePhotoCaptureEnabled {
+            request.livePhotoMovieURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("live-\(UUID().uuidString).mov")
+        }
+        request.depth = settings.depthCapture && photoOutput.isDepthDataDeliveryEnabled && format.rawKind == .none
+        return request
+    }
+
+    /// Starts one capture attempt. Returns false if AVFoundation rejected the settings.
+    private func startCapture(_ request: CaptureRequest, device: AVCaptureDevice,
+                              metadata: CaptureMetadata, completion: @escaping CaptureCompletion) -> Bool {
+        let events = eventHandler
+        let zoom = Double(device.videoZoomFactor / zoomBase)
+        var settingsID: Int64?
+        let description = describe(request, device: device)
+        // Logged (and flushed to disk) before capturing, so a crash still leaves a trace.
+        Log.capture.info("Capture attempt: \(description)")
+
+        let problem = ObjCException.catching {
+            let photoSettings = PhotoSettingsFactory.make(settings: self.settings, request: request, output: self.photoOutput)
             let id = photoSettings.uniqueID
-            let events = self.eventHandler
+            settingsID = id
             let processor = PhotoCaptureProcessor(
-                format: format,
-                zoom: Double(zoom),
+                format: request.format,
+                zoom: zoom,
+                metadata: metadata,
                 willCapture: {
                     if let events { Task { @MainActor in events(.willCapture) } }
                 },
@@ -231,19 +344,46 @@ final class CameraEngine: NSObject, @unchecked Sendable {
                 }
             )
             self.inFlight[id] = processor
-            Log.capture.info("Capture \(id): \(format.label), quality \(self.settings.quality.label), ISO \(device.iso), \(ExposureMath.formatShutter(device.exposureDuration.seconds))")
             self.photoOutput.capturePhoto(with: photoSettings, delegate: processor)
         }
+        if let problem {
+            if let settingsID { inFlight[settingsID] = nil }
+            Log.capture.error("Capture '\(request.label)' rejected: \(problem)")
+            return false
+        }
+        return true
+    }
+
+    private func describe(_ request: CaptureRequest, device: AVCaptureDevice) -> String {
+        var parts = [request.label, request.format.label,
+                     "ISO \(Int(device.iso))", ExposureMath.formatShutter(device.exposureDuration.seconds),
+                     String(format: "zoom %.2f", device.videoZoomFactor)]
+        if let dimensions = request.dimensions { parts.append("\(dimensions.width)×\(dimensions.height)") }
+        switch request.bracket {
+        case .none: break
+        case .autoBiases(let biases): parts.append("AEB \(biases.map { ExposureMath.formatEV($0) }.joined(separator: ","))")
+        case .manual(let frames): parts.append("manual bracket ×\(frames.count)")
+        }
+        if request.livePhotoMovieURL != nil { parts.append("live") }
+        if request.depth { parts.append("depth") }
+        return parts.joined(separator: " · ")
     }
 
     /// At the wide lens's native 2× crop, ask for the 12 MP crop read straight off the 48 MP
     /// sensor, rather than a 48 MP image upscaled from the crop.
-    private func sensorCropDimensions(for device: AVCaptureDevice, zoom: CGFloat) -> CMVideoDimensions? {
-        guard zoom >= LensCatalog.sensorCropZoom - 0.01, zoom <= LensCatalog.sensorCropZoom + 0.3,
+    private func sensorCropDimensions(for device: AVCaptureDevice) -> CMVideoDimensions? {
+        let zoom = device.videoZoomFactor
+        guard zoomBase == 1, device.deviceType == .builtInWideAngleCamera,
+              zoom >= LensCatalog.sensorCropZoom - 0.01, zoom <= LensCatalog.sensorCropZoom + 0.3,
               LensCatalog.isNativeCropZoom(LensCatalog.sensorCropZoom, in: device.activeFormat) else { return nil }
+        return dimensions(megapixels: 12, for: device)
+    }
+
+    /// The largest supported size in a megapixel class that the output allows.
+    private func dimensions(megapixels: Int, for device: AVCaptureDevice) -> CMVideoDimensions? {
         let limit = photoOutput.maxPhotoDimensions
         let candidates = device.activeFormat.supportedMaxPhotoDimensions.filter {
-            DeviceCapabilities.megapixelBucket(width: Int($0.width), height: Int($0.height)) == 12
+            DeviceCapabilities.megapixelBucket(width: Int($0.width), height: Int($0.height)) == megapixels
                 && $0.width <= limit.width && $0.height <= limit.height
         }
         return candidates.max { Int($0.width) * Int($0.height) < Int($1.width) * Int($1.height) }
@@ -268,6 +408,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             session.addInput(newInput)
             input = newInput
             activeLens = lens
+            deviceDidChange(camera)
             guard session.canAddOutput(photoOutput) else { throw CameraEngineError.cannotAddOutput }
             session.addOutput(photoOutput)
         } catch {
@@ -277,6 +418,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             return
         }
         configureOutput()
+        updateFramingOutput()
         installCameraControls(for: camera)
         session.commitConfiguration()
 
@@ -287,8 +429,13 @@ final class CameraEngine: NSObject, @unchecked Sendable {
     }
 
     private func resolveDevice(for lens: Lens) -> (Lens, AVCaptureDevice?) {
-        if let camera = LensCatalog.device(for: lens) { return (lens, camera) }
-        return (.wide, LensCatalog.device(for: .wide))
+        if let camera = LensCatalog.device(for: lens, depth: settings.depthCapture) { return (lens, camera) }
+        return (.wide, LensCatalog.device(for: .wide, depth: settings.depthCapture))
+    }
+
+    private func deviceDidChange(_ camera: AVCaptureDevice) {
+        zoomBase = LensCatalog.zoomBase(for: camera)
+        depthAvailable = LensCatalog.depthDevice(for: activeLens) != nil
     }
 
     private func switchLens() {
@@ -309,12 +456,14 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             session.addInput(newInput)
             input = newInput
             activeLens = lens
+            deviceDidChange(camera)
         } catch {
             if let oldInput, session.canAddInput(oldInput) { session.addInput(oldInput) }
             Log.camera.error("Lens switch failed: \(error.localizedDescription)")
             emit(.error(error.localizedDescription))
         }
         configureOutput()
+        updateFramingOutput()
         if let current = device { installCameraControls(for: current) }
         session.commitConfiguration()
 
@@ -328,8 +477,19 @@ final class CameraEngine: NSObject, @unchecked Sendable {
     private func configureOutput() {
         guard let camera = device else { return }
         let format = makeCapabilities(for: camera).effectiveFormat(for: settings.photoFormat)
+        if let problem = ObjCException.catching({ self.applyOutputConfiguration(camera: camera, format: format) }) {
+            Log.camera.error("Output configuration rejected: \(problem)")
+            emit(.error("Some capture options aren't supported on this camera"))
+        }
+    }
 
+    private func applyOutputConfiguration(camera: AVCaptureDevice, format: PhotoFormat) {
         photoOutput.maxPhotoQualityPrioritization = .quality
+        // Live Photo can't be combined with RAW or ProRAW. Turn it off before ProRAW changes.
+        let wantsLivePhoto = settings.livePhoto && format.rawKind == .none
+        if !wantsLivePhoto, photoOutput.isLivePhotoCaptureEnabled {
+            photoOutput.isLivePhotoCaptureEnabled = false
+        }
         if photoOutput.isAppleProRAWSupported {
             photoOutput.isAppleProRAWEnabled = format.rawKind == .proRaw
         }
@@ -344,10 +504,39 @@ final class CameraEngine: NSObject, @unchecked Sendable {
         if let index = DeviceCapabilities.bestDimensionIndex(forMegapixels: settings.megapixels, in: sizes) {
             photoOutput.maxPhotoDimensions = dimensions[index]
         }
+
+        // Turned on last: ProRAW must already be off, or Live Photo isn't supported.
+        if wantsLivePhoto, photoOutput.isLivePhotoCaptureSupported {
+            photoOutput.isLivePhotoCaptureEnabled = true
+        }
+
+        // Depth must be on before mattes can be enabled, and mattes off before depth is disabled.
+        let wantsDepth = settings.depthCapture && photoOutput.isDepthDataDeliverySupported
+        if wantsDepth {
+            photoOutput.isDepthDataDeliveryEnabled = true
+            if photoOutput.isPortraitEffectsMatteDeliverySupported {
+                photoOutput.isPortraitEffectsMatteDeliveryEnabled = true
+            }
+            photoOutput.enabledSemanticSegmentationMatteTypes = photoOutput.availableSemanticSegmentationMatteTypes
+        } else {
+            photoOutput.enabledSemanticSegmentationMatteTypes = []
+            if photoOutput.isPortraitEffectsMatteDeliverySupported {
+                photoOutput.isPortraitEffectsMatteDeliveryEnabled = false
+            }
+            if photoOutput.isDepthDataDeliverySupported {
+                photoOutput.isDepthDataDeliveryEnabled = false
+            }
+        }
     }
 
     /// Camera Control button (iPhone 16 and later): system zoom slider plus custom EV and ISO sliders.
     private func installCameraControls(for camera: AVCaptureDevice) {
+        if let problem = ObjCException.catching({ self.installCameraControlsUnchecked(for: camera) }) {
+            Log.camera.error("Camera Control setup rejected: \(problem)")
+        }
+    }
+
+    private func installCameraControlsUnchecked(for camera: AVCaptureDevice) {
         guard session.supportsControls else { return }
         session.setControlsDelegate(self, queue: queue)
         for control in session.controls { session.removeControl(control) }
@@ -385,7 +574,9 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             Log.camera.error("lockForConfiguration failed: \(error.localizedDescription)")
             return
         }
-        body(device)
+        if let problem = ObjCException.catching({ body(device) }) {
+            Log.camera.error("Device configuration rejected: \(problem)")
+        }
         device.unlockForConfiguration()
     }
 
@@ -474,8 +665,8 @@ final class CameraEngine: NSObject, @unchecked Sendable {
     }
 
     private func applyZoom(_ d: AVCaptureDevice) {
-        let upper = min(d.maxAvailableVideoZoomFactor, 15)
-        d.videoZoomFactor = ExposureMath.clamp(CGFloat(settings.zoom), d.minAvailableVideoZoomFactor, upper)
+        let upper = min(d.maxAvailableVideoZoomFactor, 15 * zoomBase)
+        d.videoZoomFactor = ExposureMath.clamp(CGFloat(settings.zoom) * zoomBase, d.minAvailableVideoZoomFactor, upper)
     }
 
     private func normalized(_ gains: AVCaptureDevice.WhiteBalanceGains, for d: AVCaptureDevice) -> AVCaptureDevice.WhiteBalanceGains {
@@ -517,7 +708,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
         state.lensPosition = (d.lensPosition * 100).rounded() / 100
         state.kelvin = wb.temperature.isFinite ? (wb.temperature / 50).rounded() * 50 : 0
         state.tint = wb.tint.isFinite ? wb.tint.rounded() : 0
-        state.zoom = (Double(d.videoZoomFactor) * 100).rounded() / 100
+        state.zoom = (Double(d.videoZoomFactor / zoomBase) * 100).rounded() / 100
         state.isAdjustingFocus = d.isAdjustingFocus
         state.isAdjustingExposure = d.isAdjustingExposure
 
@@ -606,6 +797,9 @@ final class CameraEngine: NSObject, @unchecked Sendable {
         var caps = DeviceCapabilities(device: camera, output: photoOutput, supportsControls: session.supportsControls)
         caps.activeLens = activeLens
         caps.lensFactor = lenses.first { $0.lens == activeLens && !$0.isSensorCrop }?.factor ?? 1
+        caps.minZoom /= Double(zoomBase)
+        caps.maxZoom = min(caps.maxZoom, 15 * Double(zoomBase)) / Double(zoomBase)
+        caps.supportsDepthCapture = depthAvailable
         return caps
     }
 

@@ -34,6 +34,7 @@ targets:
         NSCameraUsageDescription: "ProCam needs the camera to take photos."
         NSPhotoLibraryAddUsageDescription: "ProCam saves the photos you take to your library."
         NSMotionUsageDescription: "ProCam uses motion data for the horizon level."
+        NSLocationWhenInUseUsageDescription: "When geotagging is on, ProCam adds your location to the photos you take."
         ITSAppUsesNonExemptEncryption: false
         LSApplicationQueriesSchemes:
           - photos-redirect
@@ -42,6 +43,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.procam.app
         PRODUCT_NAME: ProCam
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_OBJC_BRIDGING_HEADER: ProCam/Support/ProCam-Bridging-Header.h
 
   ProCamTests:
     type: bundle.unit-test

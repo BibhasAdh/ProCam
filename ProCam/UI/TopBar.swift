@@ -45,6 +45,27 @@ struct TopBar: View {
 
             Spacer(minLength: 0)
 
+            if model.capabilities.maxBracketCount >= 2 || model.capabilities.supportsLivePhoto {
+                Menu {
+                    if model.capabilities.maxBracketCount >= 2 {
+                        Picker("Drive", selection: $model.settings.driveMode) {
+                            ForEach(DriveMode.allCases, id: \.self) { Text($0.label).tag($0) }
+                        }
+                        if model.settings.driveMode == .bracket {
+                            Picker("Frames", selection: $model.settings.bracketCount) {
+                                ForEach(model.capabilities.bracketCountOptions, id: \.self) { Text("\($0) frames").tag($0) }
+                            }
+                        }
+                    }
+                    if model.capabilities.supportsLivePhoto {
+                        Toggle("Live Photo", isOn: $model.settings.livePhoto)
+                    }
+                } label: {
+                    driveLabel
+                }
+                .accessibilityLabel("Drive mode")
+            }
+
             Button {
                 model.cycleTimer()
             } label: {
@@ -87,5 +108,16 @@ struct TopBar: View {
         .foregroundStyle(theme.foreground)
         .padding(.horizontal, 16)
         .frame(height: 44)
+    }
+
+    @ViewBuilder private var driveLabel: some View {
+        if model.settings.driveMode == .bracket {
+            TagBadge(text: "BKT \(min(model.settings.bracketCount, model.capabilities.maxBracketCount))", highlighted: true)
+        } else {
+            let live = model.settings.livePhoto && model.capabilities.allowsLivePhoto(with: model.effectiveFormat)
+            Image(systemName: live ? "livephoto" : "livephoto.slash")
+                .foregroundStyle(live ? theme.accent : theme.foreground)
+                .frame(width: 28, height: 28)
+        }
     }
 }

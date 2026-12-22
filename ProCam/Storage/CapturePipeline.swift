@@ -44,11 +44,7 @@ enum CapturePipeline {
             let start = Date()
             let heif = try NaturalDeveloper.develop(dng: raw, tone: tone, zoom: output.zoom)
             Log.capture.info("Natural develop took \(String(format: "%.2f", Date().timeIntervalSince(start))) s")
-            final = CaptureOutput(processedData: heif,
-                                  rawData: output.format == .naturalRaw ? raw : nil,
-                                  thumbnail: output.thumbnail,
-                                  format: output.format,
-                                  zoom: output.zoom)
+            final = output.replacing(processedData: heif, rawData: output.format == .naturalRaw ? raw : nil)
         }
         return ProcessedCapture(output: final, review: makeReviewItem(final))
     }

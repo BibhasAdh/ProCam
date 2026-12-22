@@ -71,6 +71,39 @@ enum ExposureMath {
         return log2(Double(aperture * aperture) / shutter) - log2(Double(iso) / 100)
     }
 
+    // MARK: Bracketing
+
+    /// EV offsets for a bracket, centred on zero: 3 × 1 EV → [-1, 0, +1].
+    static func bracketBiases(count: Int, step: Float) -> [Float] {
+        let n = max(1, count)
+        let half = Float(n - 1) / 2
+        return (0..<n).map { (Float($0) - half) * step }
+    }
+
+    /// Manual-exposure bracket frames around a base exposure. Each offset goes on the shutter
+    /// first, to keep noise down. Whatever the shutter range can't cover goes on ISO.
+    static func manualBracket(baseSeconds: Double, baseISO: Float, biases: [Float],
+                              shutterRange: ClosedRange<Double>, isoRange: ClosedRange<Float>) -> [(seconds: Double, iso: Float)] {
+        biases.map { bias in
+            let wanted = baseSeconds * pow(2, Double(bias))
+            let seconds = clamp(wanted, shutterRange.lowerBound, shutterRange.upperBound)
+            let remainder = wanted / seconds
+            let iso = clamp(Float(Double(baseISO) * remainder), isoRange.lowerBound, isoRange.upperBound)
+            return (seconds, iso)
+        }
+    }
+
+    static func formatStep(_ step: Float) -> String {
+        let thirds = Int((step * 3).rounded())
+        switch thirds {
+        case 1: return "⅓"
+        case 2: return "⅔"
+        default:
+            if thirds % 3 == 0 { return "\(thirds / 3)" }
+            return String(format: "%.1f", step)
+        }
+    }
+
     /// ISO that keeps total exposure unchanged when the shutter goes from `currentSeconds` to `newSeconds`.
     static func equivalentISO(currentISO: Float, currentSeconds: Double, newSeconds: Double) -> Float {
         guard currentISO > 0, currentSeconds > 0, newSeconds > 0 else { return currentISO }

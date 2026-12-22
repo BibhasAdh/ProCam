@@ -190,6 +190,19 @@ enum FlashSetting: String, Codable, CaseIterable, Sendable {
     }
 }
 
+enum DriveMode: String, Codable, CaseIterable, Sendable {
+    case single
+    /// Auto exposure bracketing: several frames at different exposures in one press.
+    case bracket
+
+    var label: String {
+        switch self {
+        case .single: return "Single"
+        case .bracket: return "Bracket"
+        }
+    }
+}
+
 enum GridStyle: String, Codable, CaseIterable, Sendable {
     case none, thirds, golden, quarters, square, crosshair
 
@@ -238,6 +251,15 @@ struct CameraSettings: Codable, Equatable, Sendable {
     var fastCapturePrioritization = false
     var naturalTone: NaturalTone = .natural
 
+    var driveMode: DriveMode = .single
+    var bracketCount: Int = 3
+    /// EV spacing between bracketed frames.
+    var bracketStep: Float = 1
+    var livePhoto = false
+    /// Uses a depth-capable camera (LiDAR, dual or TrueDepth) and embeds depth data plus
+    /// portrait and semantic mattes (hair, skin, teeth, glasses, sky) in HEIF captures.
+    var depthCapture = false
+
     var grid: GridStyle = .thirds
     var showLevel = true
     var haptics = true
@@ -257,6 +279,7 @@ struct CameraSettings: Codable, Equatable, Sendable {
         case focusMode, lensPosition, smoothAutoFocus, focusRange
         case wbMode, kelvin, tint, zoom
         case photoFormat, megapixels, quality, flash, responsiveCapture, fastCapturePrioritization, naturalTone
+        case driveMode, bracketCount, bracketStep, livePhoto, depthCapture
         case grid, showLevel, haptics, timer
     }
 }
@@ -292,6 +315,11 @@ extension CameraSettings {
         responsiveCapture = value(.responsiveCapture, responsiveCapture)
         fastCapturePrioritization = value(.fastCapturePrioritization, fastCapturePrioritization)
         naturalTone = value(.naturalTone, naturalTone)
+        driveMode = value(.driveMode, driveMode)
+        bracketCount = value(.bracketCount, bracketCount)
+        bracketStep = value(.bracketStep, bracketStep)
+        livePhoto = value(.livePhoto, livePhoto)
+        depthCapture = value(.depthCapture, depthCapture)
         grid = value(.grid, grid)
         showLevel = value(.showLevel, showLevel)
         haptics = value(.haptics, haptics)
@@ -308,7 +336,8 @@ enum SettingsDomain: Hashable, Sendable {
 
 extension CameraSettings {
     func changedDomains(from old: CameraSettings) -> Set<SettingsDomain> {
-        if lens != old.lens {
+        // Depth capture swaps the physical camera for a depth-capable one, so it is a lens change.
+        if lens != old.lens || depthCapture != old.depthCapture {
             return [.lens, .exposure, .focus, .whiteBalance, .zoom, .output]
         }
         var domains = Set<SettingsDomain>()
@@ -327,7 +356,8 @@ extension CameraSettings {
             domains.insert(.zoom)
         }
         if photoFormat != old.photoFormat || megapixels != old.megapixels || quality != old.quality
-            || responsiveCapture != old.responsiveCapture || fastCapturePrioritization != old.fastCapturePrioritization {
+            || responsiveCapture != old.responsiveCapture || fastCapturePrioritization != old.fastCapturePrioritization
+            || livePhoto != old.livePhoto {
             domains.insert(.output)
         }
         return domains

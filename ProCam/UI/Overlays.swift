@@ -68,6 +68,101 @@ struct LevelOverlay: View {
     }
 }
 
+/// Framing Assist drawing: dims everything outside the suggested framing, marks the subject,
+/// and shows the scene's horizon when it's tilted.
+struct FramingAssistOverlay: View {
+    @Environment(\.theme) private var theme
+    let overlay: FramingOverlay
+
+    var body: some View {
+        ZStack {
+            if !overlay.looksGood {
+                let crop = overlay.crop
+                Canvas { context, size in
+                    var path = Path(CGRect(origin: .zero, size: size))
+                    path.addRect(crop)
+                    context.fill(path, with: .color(.black.opacity(0.4)), style: FillStyle(eoFill: true))
+                }
+                Rectangle()
+                    .stroke(theme.accent, style: StrokeStyle(lineWidth: 1.5, dash: [7, 5]))
+                    .frame(width: crop.width, height: crop.height)
+                    .position(x: crop.midX, y: crop.midY)
+            }
+            if let subject = overlay.subject {
+                SubjectCorners()
+                    .stroke(overlay.looksGood ? theme.positive : theme.foreground.opacity(0.85), lineWidth: 1.5)
+                    .frame(width: subject.width, height: subject.height)
+                    .position(x: subject.midX, y: subject.midY)
+            }
+            if let degrees = overlay.horizonScreenDegrees {
+                Rectangle()
+                    .fill(theme.accent.opacity(0.8))
+                    .frame(width: 260, height: 1)
+                    .rotationEffect(.degrees(degrees))
+            }
+        }
+        .animation(.easeOut(duration: 0.35), value: overlay)
+    }
+}
+
+/// Corner brackets around the detected subject.
+struct SubjectCorners: Shape {
+    func path(in rect: CGRect) -> Path {
+        let length = min(18, min(rect.width, rect.height) / 3)
+        var path = Path()
+        for corner in [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
+                       CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)] {
+            let dx: CGFloat = corner.x == rect.minX ? length : -length
+            let dy: CGFloat = corner.y == rect.minY ? length : -length
+            path.move(to: CGPoint(x: corner.x + dx, y: corner.y))
+            path.addLine(to: corner)
+            path.addLine(to: CGPoint(x: corner.x, y: corner.y + dy))
+        }
+        return path
+    }
+}
+
+/// Framing Assist instruction, score, and the button that zooms to the suggestion.
+struct FramingGuidePill: View {
+    @Environment(\.theme) private var theme
+    let overlay: FramingOverlay
+    let onApply: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: overlay.symbol)
+                .foregroundStyle(overlay.looksGood ? theme.positive : theme.accent)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(overlay.message)
+                    .font(.system(size: 13, weight: .semibold))
+                if let detail = detailText {
+                    Text(detail)
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(theme.foreground.opacity(0.7))
+                }
+            }
+            if overlay.canApply {
+                Button("Apply", action: onApply)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(theme.onAccent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill(theme.accent))
+            }
+        }
+        .foregroundStyle(theme.foreground)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Capsule().fill(Color.black.opacity(0.6)))
+        .animation(.snappy(duration: 0.2), value: overlay.message)
+    }
+
+    private var detailText: String? {
+        let parts = [overlay.scoreText.map { "Score \($0)" }, overlay.horizonText].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
 struct FocusReticle: View {
     @Environment(\.theme) private var theme
     let locked: Bool

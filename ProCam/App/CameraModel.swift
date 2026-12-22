@@ -14,6 +14,22 @@ struct FocusIndicator: Equatable {
     let point: CGPoint
 }
 
+/// What the viewfinder draws for Framing Assist. Rects are in preview-layer coordinates.
+struct FramingOverlay: Equatable {
+    var crop: CGRect
+    var subject: CGRect?
+    var message: String
+    var symbol: String
+    /// Relative zoom that the suggestion needs once it's centred.
+    var zoomFactor: Double
+    var canApply: Bool
+    var looksGood: Bool
+    var scoreText: String?
+    /// On-screen rotation of the detected horizon line (SwiftUI degrees, clockwise).
+    var horizonScreenDegrees: Double?
+    var horizonText: String?
+}
+
 /// UI state for the camera screen. It sends setting changes to the CameraEngine and
 /// receives live device state back.
 @MainActor
@@ -46,13 +62,27 @@ final class CameraModel {
     private(set) var statusMessage: String?
     private(set) var interruptionMessage: String?
     private(set) var iconRotation: Angle = .zero
+    private(set) var framingAssist = false
+    private(set) var framing: FramingOverlay?
 
     let engine = CameraEngine()
     let level = LevelMonitor()
 
+    /// Geotag, artist and copyright. Not part of presets.
+    var profile: CaptureProfile {
+        didSet {
+            guard profile != oldValue else { return }
+            profile.save()
+            if profile.geotag != oldValue.geotag { updateLocationUpdates() }
+        }
+    }
+
     // MARK: Non-observed plumbing
 
     private let store: SettingsStore
+    @ObservationIgnored private let location = LocationProvider()
+    @ObservationIgnored private let framingAnalyzer = FramingAnalyzer()
+    @ObservationIgnored private var smoothedFramingCrop: CGRect?
     @ObservationIgnored private weak var previewLayer: AVCaptureVideoPreviewLayer?
     @ObservationIgnored private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     @ObservationIgnored private var observers: [any NSObjectProtocol] = []
@@ -75,7 +105,10 @@ final class CameraModel {
             storage = newValue
             store.saveCurrent(newValue)
             let domains = newValue.changedDomains(from: old)
-            if domains.contains(.zoom) || domains.contains(.lens) { lastLocalZoomChange = Date() }
+            if domains.contains(.zoom) || domains.contains(.lens) {
+                lastLocalZoomChange = Date()
+                smoothedFramingCrop = nil
+            }
             if aeafLocked && !domains.isDisjoint(with: [.exposure, .focus, .lens]) { aeafLocked = false }
             if !domains.isEmpty { engine.apply(newValue, domains: domains) }
         }
@@ -87,10 +120,12 @@ final class CameraModel {
         self.store = store
         self.storage = loaded
         self.presets = store.loadPresets()
+        self.profile = CaptureProfile.load()
         self.cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
         self.lastBackLens = loaded.lens.isFront ? .wide : loaded.lens
         CapturePipeline.clearReviewCache()
         connectEngine()
+        framingAnalyzer.setHandler { [weak self] result in self?.receive(framing: result) }
     }
 
     static let maxRecentCaptures = 10
@@ -114,6 +149,7 @@ final class CameraModel {
         installObservers()
         level.start()
         engine.start(with: storage)
+        updateLocationUpdates()
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
@@ -122,11 +158,21 @@ final class CameraModel {
         case .active:
             engine.start(with: storage)
             level.start()
+            updateLocationUpdates()
         case .background:
             engine.stop()
             level.stop()
+            location.stop()
         default:
             break
+        }
+    }
+
+    private func updateLocationUpdates() {
+        if profile.geotag && started {
+            location.start()
+        } else {
+            location.stop()
         }
     }
 
@@ -225,31 +271,41 @@ final class CameraModel {
     private func performCapture() {
         let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
         captureInFlight += 1
-        engine.capture(rotationAngle: angle) { [weak self] result in
+        let metadata = CaptureMetadata(geo: profile.geotag ? location.current : nil,
+                                       artist: profile.artist.trimmingCharacters(in: .whitespaces),
+                                       copyright: profile.copyright.trimmingCharacters(in: .whitespaces))
+        if profile.geotag && metadata.geo == nil {
+            Log.capture.info("Geotag on, but no recent location fix; saving without location")
+        }
+        engine.capture(settings: storage, rotationAngle: angle, metadata: metadata) { [weak self] result in
             self?.handleCapture(result)
         }
     }
 
-    private func handleCapture(_ result: Result<CaptureOutput, Error>) {
+    private func handleCapture(_ result: Result<[CaptureOutput], Error>) {
         captureInFlight = max(0, captureInFlight - 1)
         switch result {
-        case .success(let output):
-            if let thumbnail = output.thumbnail { lastThumbnail = thumbnail }
+        case .success(let outputs):
+            if let thumbnail = outputs.first?.thumbnail { lastThumbnail = thumbnail }
+            if outputs.count > 1 { showStatus("Bracket: \(outputs.count) frames") }
             let tone = storage.naturalTone
-            processingCount += 1
+            processingCount += outputs.count
             Task { [weak self] in
-                var processingDone = false
-                do {
-                    // Runs off the main actor: Natural develop, viewer image, temp file.
-                    let processed = try await CapturePipeline.process(output, tone: tone)
-                    if let review = processed.review { self?.addRecent(review) }
-                    self?.processingCount -= 1
-                    processingDone = true
-                    try await PhotoLibrarySaver.save(processed.output)
-                } catch {
-                    if !processingDone { self?.processingCount -= 1 }
-                    Log.capture.error("Capture processing/save failed: \(error.localizedDescription)")
-                    self?.showStatus(error.localizedDescription)
+                // Frames go one at a time, so a bracket of 48 MP RAWs doesn't develop all at once.
+                for output in outputs {
+                    var processingDone = false
+                    do {
+                        // Runs off the main actor: Natural develop, viewer image, temp file.
+                        let processed = try await CapturePipeline.process(output, tone: tone)
+                        if let review = processed.review { self?.addRecent(review) }
+                        self?.processingCount -= 1
+                        processingDone = true
+                        try await PhotoLibrarySaver.save(processed.output)
+                    } catch {
+                        if !processingDone { self?.processingCount -= 1 }
+                        Log.capture.error("Capture processing/save failed: \(error.localizedDescription)")
+                        self?.showStatus(error.localizedDescription)
+                    }
                 }
             }
         case .failure(let error):
@@ -269,6 +325,107 @@ final class CameraModel {
 
     /// The thumbnail opens the in-app viewer, or the Photos app when nothing was shot yet.
     var canReview: Bool { !recentCaptures.isEmpty }
+
+    // MARK: - Framing assist
+
+    /// True once the camera is aimed at the suggestion (or the framing already works).
+    var isFramingAligned: Bool {
+        guard let framing else { return false }
+        return framing.canApply || framing.looksGood
+    }
+
+    func toggleFramingAssist() {
+        framingAssist.toggle()
+        smoothedFramingCrop = nil
+        framing = nil
+        if framingAssist {
+            configureFramingAnalyzer()
+            engine.setFramingAnalyzer(framingAnalyzer)
+            showStatus("Framing assist on")
+        } else {
+            engine.setFramingAnalyzer(nil)
+        }
+    }
+
+    /// Zooms to the suggested framing. Meant for when the suggestion is centred, since zoom
+    /// always crops the middle of the frame.
+    func applySuggestedFraming() {
+        guard let overlay = framing, overlay.zoomFactor > 1.05 else { return }
+        let target = ExposureMath.clamp(storage.zoom * overlay.zoomFactor, capabilities.minZoom, capabilities.maxZoom)
+        update { $0.zoom = (target * 100).rounded() / 100 }
+        framing = nil
+    }
+
+    private func configureFramingAnalyzer() {
+        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
+        let headroom = capabilities.maxZoom / max(storage.zoom, 0.01)
+        framingAnalyzer.configure(rotationAngle: Int(angle.rounded()), maxZoom: max(1, min(3, headroom)))
+    }
+
+    private func receive(framing result: FramingResult) {
+        guard framingAssist, let layer = previewLayer else { return }
+        configureFramingAnalyzer()
+
+        // Steady the suggestion: ease towards a nearby result, jump to a different one.
+        var crop = result.crop
+        if let previous = smoothedFramingCrop, FramingMath.iou(previous, crop) > 0.4 {
+            crop = FramingMath.blend(previous, crop, amount: 0.5)
+        }
+        smoothedFramingCrop = crop
+
+        // Upright → sensor orientation (metadata-output space) → preview layer.
+        let toSensor = 360 - result.rotationAngle
+        func layerRect(_ rect: CGRect) -> CGRect {
+            layer.layerRectConverted(fromMetadataOutputRect: FramingMath.rotate(rect, clockwiseDegrees: toSensor))
+        }
+
+        let guide = FramingMath.guidance(for: crop)
+        let zoom = crop.width > 0 ? Double(1 / crop.width) : 1
+        var overlay = FramingOverlay(crop: layerRect(crop),
+                                     subject: result.subject.map(layerRect),
+                                     message: "",
+                                     symbol: "viewfinder",
+                                     zoomFactor: zoom,
+                                     canApply: false,
+                                     looksGood: false)
+        if !result.hasSubject {
+            overlay.message = "No clear subject. Try moving closer"
+            overlay.symbol = "eye.slash"
+        } else if result.isCurrentBest || (guide.centered && zoom < 1.05) {
+            overlay.message = "Framing looks good"
+            overlay.symbol = "checkmark.circle"
+            overlay.looksGood = true
+            overlay.scoreText = "\(Int((result.currentScore * 100).rounded()))"
+        } else if !guide.centered {
+            let (text, symbol) = Self.aimInstruction(guide)
+            overlay.message = text
+            overlay.symbol = symbol
+            overlay.scoreText = "\(Int((result.currentScore * 100).rounded())) → \(Int((result.bestScore * 100).rounded()))"
+        } else {
+            let total = currentLensFactor * storage.zoom * zoom
+            overlay.message = "Zoom to " + String(format: "%.1f×", total)
+            overlay.symbol = "plus.magnifyingglass"
+            overlay.canApply = true
+            overlay.scoreText = "\(Int((result.currentScore * 100).rounded())) → \(Int((result.bestScore * 100).rounded()))"
+        }
+
+        if let degrees = result.horizonDegrees, abs(degrees) >= 0.7, abs(degrees) <= 20, !storage.lens.isFront {
+            overlay.horizonScreenDegrees = -(degrees + Double(result.rotationAngle - 90))
+            overlay.horizonText = String(format: "Horizon %.1f°", abs(degrees))
+        }
+        framing = overlay
+    }
+
+    private static func aimInstruction(_ guide: FramingGuidance) -> (String, String) {
+        let tolerance = 0.06
+        let horizontal: String? = abs(guide.panX) > tolerance ? (guide.panX > 0 ? "right" : "left") : nil
+        let vertical: String? = abs(guide.panY) > tolerance ? (guide.panY > 0 ? "down" : "up") : nil
+        // SF Symbols name these "arrow.up.right" etc.: vertical part first.
+        let parts = [vertical, horizontal].compactMap { $0 }
+        let symbol = parts.isEmpty ? "viewfinder" : "arrow." + parts.joined(separator: ".")
+        let words = [horizontal, vertical].compactMap { $0 }.joined(separator: " and ")
+        return ("Aim \(words)", symbol)
+    }
 
     // MARK: - Viewfinder gestures
 
@@ -606,5 +763,6 @@ final class CameraModel {
         default: return
         }
         withAnimation(.snappy) { iconRotation = angle }
+        if framingAssist { configureFramingAnalyzer() }
     }
 }

@@ -40,20 +40,48 @@ struct LogEntry: Sendable, Identifiable {
     let message: String
 }
 
+/// Keeps the log in memory and also writes it straight to disk, so the log from a session that
+/// crashed can be read on the next launch (see `previousSessionLog`).
 final class LogStore: @unchecked Sendable {
     static let shared = LogStore()
 
     private let lock = NSLock()
     private var entries: [LogEntry] = []
     private let capacity = 500
+    private let fileHandle: FileHandle?
+    private let previousSessionURL: URL
+    private let lineFormatter = ISO8601DateFormatter()
+
+    private init() {
+        let fileManager = FileManager.default
+        let caches = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fileManager.temporaryDirectory
+        let currentURL = caches.appendingPathComponent("procam-session.log")
+        previousSessionURL = caches.appendingPathComponent("procam-previous-session.log")
+        try? fileManager.removeItem(at: previousSessionURL)
+        if fileManager.fileExists(atPath: currentURL.path) {
+            try? fileManager.moveItem(at: currentURL, to: previousSessionURL)
+        }
+        fileManager.createFile(atPath: currentURL.path, contents: nil)
+        fileHandle = try? FileHandle(forWritingTo: currentURL)
+    }
 
     func append(level: LogEntry.Level, category: String, message: String) {
         lock.lock()
         defer { lock.unlock() }
-        entries.append(LogEntry(date: Date(), level: level, category: category, message: message))
+        let entry = LogEntry(date: Date(), level: level, category: category, message: message)
+        entries.append(entry)
         if entries.count > capacity {
             entries.removeFirst(entries.count - capacity)
         }
+        // Unbuffered write, so the line survives a crash right after it.
+        let line = "\(lineFormatter.string(from: entry.date)) [\(level.rawValue)] \(category): \(message)\n"
+        try? fileHandle?.write(contentsOf: Data(line.utf8))
+    }
+
+    /// The full log of the previous app session, including one that ended in a crash.
+    func previousSessionLog() -> String? {
+        guard let text = try? String(contentsOf: previousSessionURL, encoding: .utf8), !text.isEmpty else { return nil }
+        return text
     }
 
     func snapshot() -> [LogEntry] {

@@ -52,6 +52,12 @@ struct Viewfinder: View {
             GridOverlay(style: model.settings.grid)
                 .allowsHitTesting(false)
 
+            if let framing = model.framing {
+                FramingAssistOverlay(overlay: framing)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+
             if model.settings.showLevel && !model.level.isFlat {
                 LevelOverlay(roll: model.level.roll)
                     .allowsHitTesting(false)
@@ -119,8 +125,26 @@ struct Viewfinder: View {
             }
             .padding(.top, 10)
         }
+        .overlay(alignment: .topTrailing) {
+            Button {
+                model.toggleFramingAssist()
+            } label: {
+                Image(systemName: "viewfinder")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(model.framingAssist ? theme.onAccent : theme.foreground)
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(model.framingAssist ? theme.accent : Color.black.opacity(0.45)))
+            }
+            .rotationEffect(model.iconRotation)
+            .padding(10)
+            .accessibilityLabel(model.framingAssist ? "Turn off framing assist" : "Turn on framing assist")
+        }
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
+                if model.framingAssist, let framing = model.framing, model.selectedControl == nil {
+                    FramingGuidePill(overlay: framing) { model.applySuggestedFraming() }
+                        .transition(.opacity)
+                }
                 LensSelector()
                 if let kind = model.selectedControl {
                     DialPanel(kind: kind)
@@ -131,6 +155,10 @@ struct Viewfinder: View {
         .clipped()
         .animation(.snappy(duration: 0.25), value: model.selectedControl)
         .animation(.easeOut(duration: 0.2), value: model.statusMessage)
+        .animation(.easeOut(duration: 0.25), value: model.framing == nil)
+        .sensoryFeedback(.selection, trigger: model.isFramingAligned) { _, aligned in
+            aligned && model.settings.haptics
+        }
         .onChange(of: model.shutterBlink) {
             blinkOpacity = 0.7
             withAnimation(.easeOut(duration: 0.25)) { blinkOpacity = 0 }

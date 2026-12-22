@@ -42,6 +42,11 @@ extension DeviceCapabilities {
         supportsResponsiveCapture = output.isResponsiveCaptureSupported
         supportsFastCapturePrioritization = output.isFastCapturePrioritizationSupported
         supportsCameraControl = supportsControls
+        maxBracketCount = output.maxBracketedCapturePhotoCount
+        supportsLivePhoto = output.isLivePhotoCaptureSupported
+        depthActive = output.isDepthDataDeliveryEnabled
+        supportsPortraitMatte = output.isPortraitEffectsMatteDeliveryEnabled
+        semanticMatteCount = output.enabledSemanticSegmentationMatteTypes.count
     }
 }
 

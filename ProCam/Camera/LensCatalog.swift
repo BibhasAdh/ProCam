@@ -34,6 +34,35 @@ enum LensCatalog {
         }
     }
 
+    /// The camera to use for a lens: a depth-capable one when depth capture is on and available.
+    static func device(for lens: Lens, depth: Bool) -> AVCaptureDevice? {
+        if depth, let camera = depthDevice(for: lens) { return camera }
+        return device(for: lens)
+    }
+
+    /// Depth-capable cameras with the same framing as the lens: LiDAR + wide, then dual
+    /// (wide + tele), then dual wide (ultra wide + wide) on the back; TrueDepth on the front.
+    static func depthDevice(for lens: Lens) -> AVCaptureDevice? {
+        switch lens {
+        case .wide:
+            return AVCaptureDevice.default(.builtInLiDARDepthCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(.builtInDualCamera, for: .video, position: .back)
+                ?? AVCaptureDevice.default(.builtInDualWideCamera, for: .video, position: .back)
+        case .front:
+            return AVCaptureDevice.default(.builtInTrueDepthCamera, for: .video, position: .front)
+        case .ultraWide, .telephoto:
+            return nil
+        }
+    }
+
+    /// Device zoom factor that matches 1× on the lens. On a dual-wide virtual camera, zoom 1
+    /// is the ultra wide, so the wide lens starts at the first switch-over factor (usually 2).
+    static func zoomBase(for device: AVCaptureDevice) -> CGFloat {
+        guard device.deviceType == .builtInDualWideCamera,
+              let switchOver = device.virtualDeviceSwitchOverVideoZoomFactors.first else { return 1 }
+        return CGFloat(switchOver.doubleValue)
+    }
+
     /// Back lens options on this phone, with their magnification relative to the wide camera.
     static func discover() -> [LensInfo] {
         guard let wide = device(for: .wide) else { return [] }

@@ -60,6 +60,8 @@ struct SettingsView: View {
                     }
                 }
 
+                ExtrasSettingsSections()
+
                 Section("Exposure") {
                     Picker("Auto: slowest shutter", selection: $model.settings.autoSlowestShutter) {
                         Text("Device default").tag(Double?.none)
@@ -173,3 +175,71 @@ struct SettingsView: View {
         return "\(iso) · \(shutter) · \(wb) · \(preset.photoFormat.label)"
     }
 }
+
+/// Drive mode, bracketing, Live Photo, depth, and the metadata profile.
+private struct ExtrasSettingsSections: View {
+    @Environment(CameraModel.self) private var model
+
+    private let bracketSteps: [Float] = [1.0 / 3, 2.0 / 3, 1, 2]
+
+    var body: some View {
+        @Bindable var model = model
+        let caps = model.capabilities
+        Section {
+            Picker("Drive", selection: $model.settings.driveMode) {
+                ForEach(DriveMode.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            .disabled(caps.maxBracketCount < 2)
+            if model.settings.driveMode == .bracket {
+                Picker("Frames", selection: $model.settings.bracketCount) {
+                    ForEach(caps.bracketCountOptions, id: \.self) { Text("\($0)").tag($0) }
+                }
+                Picker("Step", selection: $model.settings.bracketStep) {
+                    ForEach(bracketSteps, id: \.self) { step in
+                        Text("\(ExposureMath.formatStep(step)) EV").tag(step)
+                    }
+                }
+            }
+            if caps.supportsLivePhoto {
+                Toggle("Live Photo", isOn: $model.settings.livePhoto)
+            }
+            if caps.supportsDepthCapture || model.settings.depthCapture {
+                Toggle("Depth & portrait mattes", isOn: $model.settings.depthCapture)
+            }
+        } header: {
+            Text("Drive & extras")
+        } footer: {
+            Text(driveFooter(caps))
+        }
+
+        Section {
+            Toggle("Geotag photos", isOn: $model.profile.geotag)
+            TextField("Artist", text: $model.profile.artist)
+                .textInputAutocapitalization(.words)
+                .autocorrectionDisabled()
+            TextField("Copyright", text: $model.profile.copyright)
+                .autocorrectionDisabled()
+        } header: {
+            Text("Metadata")
+        } footer: {
+            Text("Written into every HEIF, JPEG and DNG. Presets don't change these. "
+                 + "Example copyright: © 2026 Your Name")
+        }
+    }
+
+    private func driveFooter(_ caps: DeviceCapabilities) -> String {
+        var parts: [String] = []
+        if model.settings.driveMode == .bracket {
+            parts.append("One press takes \(min(model.settings.bracketCount, caps.maxBracketCount)) frames "
+                         + "around the metered exposure (or your manual exposure), each saved as its own photo. "
+                         + "Brackets use fast processing, turn the flash off, and save ProRAW as Bayer RAW.")
+        }
+        if model.settings.livePhoto {
+            parts.append("Live Photo applies to HEIF and JPEG single shots only.")
+        }
+        if model.settings.depthCapture {
+            parts.append("Depth switches to a depth-capable camera and embeds depth plus hair, skin, teeth, "
+                         + "glasses and sky mattes in HEIF photos. It isn't available on every lens.")
+        }
+        return parts.isEmpty ? "Bracketing, Live Photo and depth capture." : parts.joined(separator: " ")
+    }

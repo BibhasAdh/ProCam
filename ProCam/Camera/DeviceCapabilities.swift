@@ -38,6 +38,34 @@ struct DeviceCapabilities: Sendable, Equatable {
     var supportsFastCapturePrioritization = false
     var supportsCameraControl = false
 
+    var maxBracketCount = 3
+    var supportsLivePhoto = false
+    /// A depth-capable camera exists for the current lens (LiDAR, dual, or TrueDepth on the front).
+    var supportsDepthCapture = false
+    /// Depth and matte delivery is currently enabled on the output.
+    var depthActive = false
+    var supportsPortraitMatte = false
+    var semanticMatteCount = 0
+
+    /// Bracket frame counts the UI offers on this device.
+    var bracketCountOptions: [Int] {
+        [3, 5, 7, 9].filter { $0 <= maxBracketCount }
+    }
+
+    /// Bracketing doesn't support Apple ProRAW. A ProRAW bracket falls back to Bayer RAW.
+    func bracketFormat(for format: PhotoFormat) -> PhotoFormat {
+        switch effectiveFormat(for: format) {
+        case .proRaw: return supportsBayerRAW ? .raw : fallbackProcessed
+        case .proRawHeif: return supportsBayerRAW ? .rawHeif : fallbackProcessed
+        case let other: return other
+        }
+    }
+
+    /// Live Photos and depth apply only to purely processed captures (HEIF/JPEG).
+    func allowsLivePhoto(with format: PhotoFormat) -> Bool {
+        supportsLivePhoto && format.rawKind == .none
+    }
+
     // MARK: Formats
 
     func supports(_ format: PhotoFormat) -> Bool {
