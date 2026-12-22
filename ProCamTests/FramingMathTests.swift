@@ -41,10 +41,12 @@ struct FramingMathTests {
 
     // MARK: Subject
 
-    @Test func peopleTakePriorityOverSaliency() {
+    @Test func peopleTakePriorityOverSaliency() throws {
         let human = CGRect(x: 0.4, y: 0.3, width: 0.2, height: 0.6)
         let salient = CGRect(x: 0, y: 0, width: 0.2, height: 0.2)
-        #expect(FramingMath.subject(faces: [], humans: [human], salient: [salient]) == human)
+        let subject = try #require(FramingMath.subject(faces: [], humans: [human], salient: [salient]))
+        // Clipping to the frame goes through min/max, so compare with a tolerance.
+        #expect(near(subject, human))
     }
 
     @Test func facesExpandToHeadAndShoulders() throws {

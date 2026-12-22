@@ -19,7 +19,7 @@ enum NaturalDeveloper {
         }
     }
 
-    nonisolated(unsafe) private static let context = CIContext(options: [.cacheIntermediates: false])
+    private static let context = CIContext(options: [.cacheIntermediates: false])
 
     static func develop(dng: Data, tone: NaturalTone, zoom: Double) throws -> Data {
         guard let filter = CIRAWFilter(imageData: dng, identifierHint: "com.adobe.raw-image") else {
