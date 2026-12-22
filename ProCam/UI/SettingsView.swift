@@ -243,3 +243,4 @@ private struct ExtrasSettingsSections: View {
         }
         return parts.isEmpty ? "Bracketing, Live Photo and depth capture." : parts.joined(separator: " ")
     }
+}
