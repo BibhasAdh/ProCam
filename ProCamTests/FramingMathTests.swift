@@ -63,6 +63,53 @@ struct FramingMathTests {
         #expect(FramingMath.subject(faces: [], humans: [], salient: []) == nil)
     }
 
+    // MARK: Tapped subject
+
+    @Test func tapPicksTheSmallestObjectUnderIt() {
+        let table = CGRect(x: 0.1, y: 0.4, width: 0.8, height: 0.5)
+        let cup = CGRect(x: 0.6, y: 0.5, width: 0.1, height: 0.1)
+        let picked = FramingMath.tappedSubject(at: CGPoint(x: 0.65, y: 0.55), faces: [], humans: [], objects: [table, cup])
+        #expect(near(picked, cup))
+    }
+
+    @Test func tapOnAPersonPicksThePersonWithTheirFace() {
+        let person = CGRect(x: 0.3, y: 0.2, width: 0.2, height: 0.7)
+        let face = CGRect(x: 0.35, y: 0.22, width: 0.1, height: 0.08)
+        let other = CGRect(x: 0.7, y: 0.25, width: 0.1, height: 0.08)
+        let picked = FramingMath.tappedSubject(at: CGPoint(x: 0.4, y: 0.5), faces: [face, other], humans: [person], objects: [])
+        #expect(near(picked, person))
+        #expect(!picked.intersects(other))
+    }
+
+    @Test func tapOnNothingUsesABoxAroundTheTap() {
+        let picked = FramingMath.tappedSubject(at: CGPoint(x: 0.5, y: 0.5), faces: [], humans: [], objects: [])
+        #expect(near(picked, CGRect(x: 0.4, y: 0.4, width: 0.2, height: 0.2)))
+        let corner = FramingMath.tappedSubject(at: CGPoint(x: 0.02, y: 0.02), faces: [], humans: [], objects: [])
+        #expect(corner.minX >= 0 && corner.minY >= 0)
+    }
+
+    @Test func tapNearAnObjectSnapsToIt() {
+        let vase = CGRect(x: 0.5, y: 0.5, width: 0.1, height: 0.1)
+        let picked = FramingMath.tappedSubject(at: CGPoint(x: 0.5, y: 0.47), faces: [], humans: [], objects: [vase])
+        #expect(near(picked, vase))
+    }
+
+    @Test func zoomRescalesAroundTheCentre() throws {
+        let box = CGRect(x: 0.4, y: 0.4, width: 0.1, height: 0.1)
+        let zoomed = try #require(FramingMath.rescaled(box, byZoom: 2))
+        #expect(near(zoomed, CGRect(x: 0.3, y: 0.3, width: 0.2, height: 0.2)))
+        // Zooming in on the centre pushes an edge subject out of the frame.
+        #expect(FramingMath.rescaled(CGRect(x: 0.02, y: 0.02, width: 0.1, height: 0.1), byZoom: 3) == nil)
+    }
+
+    @Test func pointRotationMatchesRectRotation() {
+        let p = CGPoint(x: 0.2, y: 0.7)
+        let rotated = FramingMath.rotate(p, clockwiseDegrees: 90)
+        #expect(abs(rotated.x - 0.3) < 1e-9 && abs(rotated.y - 0.2) < 1e-9)
+        let back = FramingMath.rotate(rotated, clockwiseDegrees: 270)
+        #expect(abs(back.x - p.x) < 1e-9 && abs(back.y - p.y) < 1e-9)
+    }
+
     // MARK: Candidates and scoring
 
     @Test func candidatesKeepTheWholeSubjectAndIncludeCurrentFrame() {

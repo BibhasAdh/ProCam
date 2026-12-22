@@ -51,6 +51,46 @@ enum FramingMath {
         return salient.max { area($0) < area($1) }
     }
 
+    /// The subject the user tapped: the smallest person, face (as head and shoulders) or object
+    /// under the tap, else the nearest object close by, else a box around the tap itself.
+    static func tappedSubject(at point: CGPoint, faces: [CGRect], humans: [CGRect], objects: [CGRect]) -> CGRect {
+        let smallestFirst: ([CGRect]) -> [CGRect] = { $0.sorted { area($0) < area($1) } }
+        if let human = smallestFirst(humans).first(where: { $0.contains(point) }) {
+            let inside = faces.filter { human.contains(CGPoint(x: $0.midX, y: $0.midY)) }
+            return (union([human] + inside) ?? human).intersection(fullFrame)
+        }
+        if let face = smallestFirst(faces).first(where: { $0.insetBy(dx: -$0.width * 0.3, dy: -$0.height * 0.3).contains(point) }),
+           let subject = subject(faces: [face], humans: [], salient: []) {
+            return subject
+        }
+        if let object = smallestFirst(objects).first(where: { $0.contains(point) }) {
+            return object
+        }
+        let centered: (CGRect) -> Double = { Double(hypot($0.midX - point.x, $0.midY - point.y)) }
+        if let nearby = (humans + objects).filter({ centered($0) < 0.12 }).min(by: { centered($0) < centered($1) }) {
+            return nearby
+        }
+        let side: CGFloat = 0.2
+        return CGRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side).intersection(fullFrame)
+    }
+
+    /// Where a subject box lands after zooming by `factor` (zoom crops around the centre).
+    /// `nil` if it ends up mostly outside the frame.
+    static func rescaled(_ box: CGRect, byZoom factor: Double) -> CGRect? {
+        let f = CGFloat(factor)
+        let scaled = CGRect(x: (box.minX - 0.5) * f + 0.5, y: (box.minY - 0.5) * f + 0.5,
+                            width: box.width * f, height: box.height * f)
+        let visible = scaled.intersection(fullFrame)
+        guard !visible.isNull, area(visible) >= area(scaled) * 0.5, area(visible) > 0.0004 else { return nil }
+        return visible
+    }
+
+    /// Rotates a normalized point (origin top-left) like `rotate(_:clockwiseDegrees:)`.
+    static func rotate(_ p: CGPoint, clockwiseDegrees degrees: Int) -> CGPoint {
+        let r = rotate(CGRect(origin: p, size: .zero), clockwiseDegrees: degrees)
+        return CGPoint(x: r.minX, y: r.minY)
+    }
+
     /// The point the composition places: eye level for people, otherwise the subject's centre.
     static func focusPoint(subject: CGRect, faces: [CGRect]) -> CGPoint {
         if let faceBox = union(faces) {
@@ -74,7 +114,9 @@ enum FramingMath {
                 let x = clamp(focus.x - target.x * side, 0, 1 - side)
                 let y = clamp(focus.y - target.y * side, 0, 1 - side)
                 let crop = CGRect(x: x, y: y, width: side, height: side)
-                guard contains(crop, subject, margin: 0.03 * side) else { continue }
+                // The same breathing room the margin score asks for, so crops aren't penalised
+                // for a tight fit this check allowed.
+                guard contains(crop, subject, margin: 0.05 * side) else { continue }
                 if !crops.contains(where: { approximatelyEqual($0, crop) }) { crops.append(crop) }
             }
         }
@@ -125,7 +167,7 @@ enum FramingMath {
             headroom = room < 0.03 ? 0.2 : (room < 0.06 ? 0.6 : 1)
         }
 
-        let zoomPenalty = 0.05 * (1 / side - 1)
+        let zoomPenalty = 0.03 * (1 / side - 1)
         let score = 0.45 * placement + 0.30 * fillScore + 0.15 * marginScore + 0.10 * headroom - zoomPenalty
         return min(1, max(0, score))
     }

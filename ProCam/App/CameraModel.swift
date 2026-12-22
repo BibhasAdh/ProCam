@@ -28,6 +28,8 @@ struct FramingOverlay: Equatable {
     /// On-screen rotation of the detected horizon line (SwiftUI degrees, clockwise).
     var horizonScreenDegrees: Double?
     var horizonText: String?
+    /// The subject was picked by a tap and is tracked.
+    var subjectPinned = false
 }
 
 /// UI state for the camera screen. It sends setting changes to the CameraEngine and
@@ -83,6 +85,8 @@ final class CameraModel {
     @ObservationIgnored private let location = LocationProvider()
     @ObservationIgnored private let framingAnalyzer = FramingAnalyzer()
     @ObservationIgnored private var smoothedFramingCrop: CGRect?
+    /// Upright point that focus last followed the tracked subject to.
+    @ObservationIgnored private var followedFocusPoint: CGPoint?
     @ObservationIgnored private weak var previewLayer: AVCaptureVideoPreviewLayer?
     @ObservationIgnored private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
     @ObservationIgnored private var observers: [any NSObjectProtocol] = []
@@ -108,6 +112,14 @@ final class CameraModel {
             if domains.contains(.zoom) || domains.contains(.lens) {
                 lastLocalZoomChange = Date()
                 smoothedFramingCrop = nil
+                if framingAssist {
+                    // A new lens frames a different scene; a zoom just rescales the subject.
+                    if domains.contains(.lens) {
+                        framingAnalyzer.unpinSubject()
+                    } else if old.zoom > 0 {
+                        framingAnalyzer.zoomChanged(by: newValue.zoom / old.zoom)
+                    }
+                }
             }
             if aeafLocked && !domains.isDisjoint(with: [.exposure, .focus, .lens]) { aeafLocked = false }
             if !domains.isEmpty { engine.apply(newValue, domains: domains) }
@@ -337,7 +349,9 @@ final class CameraModel {
     func toggleFramingAssist() {
         framingAssist.toggle()
         smoothedFramingCrop = nil
+        followedFocusPoint = nil
         framing = nil
+        framingAnalyzer.unpinSubject()
         if framingAssist {
             configureFramingAnalyzer()
             engine.setFramingAnalyzer(framingAnalyzer)
@@ -356,15 +370,44 @@ final class CameraModel {
         framing = nil
     }
 
+    /// Goes back to automatic subject detection after a tap pinned one.
+    func unpinFramingSubject() {
+        framingAnalyzer.unpinSubject()
+        followedFocusPoint = nil
+        smoothedFramingCrop = nil
+        showStatus("Subject: automatic")
+    }
+
+    /// Clockwise degrees from the sensor frame to the upright photo.
+    private var captureRotationAngle: Int {
+        Int((rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90).rounded())
+    }
+
+    /// In continuous AF, focus and metering follow the tracked subject as the camera pans, so
+    /// reframing doesn't leave the focus point on the wrong thing.
+    private func followPinnedSubject(_ subject: CGRect, rotationAngle: Int) {
+        guard storage.focusMode == .continuous, !aeafLocked else { return }
+        let center = CGPoint(x: subject.midX, y: subject.midY)
+        if let last = followedFocusPoint, hypot(last.x - center.x, last.y - center.y) < 0.04 { return }
+        followedFocusPoint = center
+        engine.focusAndMeter(at: FramingMath.rotate(center, clockwiseDegrees: 360 - rotationAngle))
+    }
+
     private func configureFramingAnalyzer() {
-        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
         let headroom = capabilities.maxZoom / max(storage.zoom, 0.01)
-        framingAnalyzer.configure(rotationAngle: Int(angle.rounded()), maxZoom: max(1, min(3, headroom)))
+        framingAnalyzer.configure(rotationAngle: captureRotationAngle, maxZoom: max(1, min(3, headroom)))
     }
 
     private func receive(framing result: FramingResult) {
         guard framingAssist, let layer = previewLayer else { return }
         configureFramingAnalyzer()
+        if result.pinLost {
+            showStatus("Subject lost. Tap to pick it again")
+            followedFocusPoint = nil
+        }
+        if result.isPinned, let subject = result.subject {
+            followPinnedSubject(subject, rotationAngle: result.rotationAngle)
+        }
 
         // Steady the suggestion: ease towards a nearby result, jump to a different one.
         var crop = result.crop
@@ -388,6 +431,7 @@ final class CameraModel {
                                      zoomFactor: zoom,
                                      canApply: false,
                                      looksGood: false)
+        overlay.subjectPinned = result.isPinned
         if !result.hasSubject {
             overlay.message = "No clear subject. Try moving closer"
             overlay.symbol = "eye.slash"
@@ -438,6 +482,13 @@ final class CameraModel {
         aeafLocked = false
         engine.focusAndMeter(at: devicePoint)
         showFocusIndicator(at: layerPoint)
+        if framingAssist {
+            // The tap also picks the framing subject (sensor point → upright photo point).
+            let upright = FramingMath.rotate(devicePoint, clockwiseDegrees: captureRotationAngle)
+            framingAnalyzer.pinSubject(at: upright)
+            followedFocusPoint = upright
+            smoothedFramingCrop = nil
+        }
     }
 
     func toggleAEAFLock() {

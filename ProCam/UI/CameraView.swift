@@ -142,7 +142,9 @@ struct Viewfinder: View {
         .overlay(alignment: .bottom) {
             VStack(spacing: 8) {
                 if model.framingAssist, let framing = model.framing, model.selectedControl == nil {
-                    FramingGuidePill(overlay: framing) { model.applySuggestedFraming() }
+                    FramingGuidePill(overlay: framing,
+                                     onApply: { model.applySuggestedFraming() },
+                                     onUnpin: { model.unpinFramingSubject() })
                         .transition(.opacity)
                 }
                 LensSelector()

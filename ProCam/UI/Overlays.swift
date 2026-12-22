@@ -90,7 +90,7 @@ struct FramingAssistOverlay: View {
             }
             if let subject = overlay.subject {
                 SubjectCorners()
-                    .stroke(overlay.looksGood ? theme.positive : theme.foreground.opacity(0.85), lineWidth: 1.5)
+                    .stroke(subjectColor, lineWidth: overlay.subjectPinned ? 2.5 : 1.5)
                     .frame(width: subject.width, height: subject.height)
                     .position(x: subject.midX, y: subject.midY)
             }
@@ -102,6 +102,11 @@ struct FramingAssistOverlay: View {
             }
         }
         .animation(.easeOut(duration: 0.35), value: overlay)
+    }
+
+    private var subjectColor: Color {
+        if overlay.looksGood { return theme.positive }
+        return overlay.subjectPinned ? theme.accent : theme.foreground.opacity(0.85)
     }
 }
 
@@ -127,6 +132,7 @@ struct FramingGuidePill: View {
     @Environment(\.theme) private var theme
     let overlay: FramingOverlay
     let onApply: () -> Void
+    let onUnpin: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -149,6 +155,16 @@ struct FramingGuidePill: View {
                     .padding(.vertical, 5)
                     .background(Capsule().fill(theme.accent))
             }
+            if overlay.subjectPinned {
+                Button(action: onUnpin) {
+                    Label("Auto", systemImage: "scope")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .overlay(Capsule().stroke(theme.foreground.opacity(0.5), lineWidth: 1))
+                }
+                .accessibilityLabel("Detect subject automatically")
+            }
         }
         .foregroundStyle(theme.foreground)
         .padding(.horizontal, 12)
@@ -158,7 +174,9 @@ struct FramingGuidePill: View {
     }
 
     private var detailText: String? {
-        let parts = [overlay.scoreText.map { "Score \($0)" }, overlay.horizonText].compactMap { $0 }
+        let parts = [overlay.subjectPinned ? "Subject locked" : nil,
+                     overlay.scoreText.map { "Score \($0)" },
+                     overlay.horizonText].compactMap { $0 }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
