@@ -53,16 +53,24 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             -quiet
 
-      - name: Package IPA
+      # ProCam.ipa has the Control Center widget and the Lock Screen camera. If the sideloading
+      # tool can't sign the extensions, ProCam-no-extensions.ipa is the same app without them.
+      - name: Package IPAs
         run: |
           mkdir -p build/Payload
           cp -R build/ProCam.xcarchive/Products/Applications/ProCam.app build/Payload/
-          cd build && zip -qry ProCam.ipa Payload
+          echo "Embedded extensions:"
+          ls build/Payload/ProCam.app/PlugIns build/Payload/ProCam.app/Extensions 2>/dev/null || true
+          (cd build && zip -qry ProCam.ipa Payload)
+          rm -rf build/Payload/ProCam.app/PlugIns build/Payload/ProCam.app/Extensions
+          (cd build && zip -qry ProCam-no-extensions.ipa Payload)
 
       - uses: actions/upload-artifact@v4
         with:
           name: ProCam-ipa
-          path: build/ProCam.ipa
+          path: |
+            build/ProCam.ipa
+            build/ProCam-no-extensions.ipa
           retention-days: 14
 
       # Runs last so a style issue never blocks getting an installable IPA.

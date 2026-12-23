@@ -43,28 +43,32 @@ struct TopBar: View {
                 TagBadge(text: "AE/AF L", highlighted: true)
             }
 
+            if model.system.isHot || model.system.isLowStorage {
+                Image(systemName: model.system.isHot ? "thermometer.high" : "externaldrive.badge.exclamationmark")
+                    .foregroundStyle(theme.warning)
+                    .accessibilityLabel(model.system.isHot ? "Phone is hot" : "Storage almost full")
+            }
+
             Spacer(minLength: 0)
 
-            if model.capabilities.maxBracketCount >= 2 || model.capabilities.supportsLivePhoto {
-                Menu {
-                    if model.capabilities.maxBracketCount >= 2 {
-                        Picker("Drive", selection: $model.settings.driveMode) {
-                            ForEach(DriveMode.allCases, id: \.self) { Text($0.label).tag($0) }
-                        }
-                        if model.settings.driveMode == .bracket {
-                            Picker("Frames", selection: $model.settings.bracketCount) {
-                                ForEach(model.capabilities.bracketCountOptions, id: \.self) { Text("\($0) frames").tag($0) }
-                            }
-                        }
+            Menu {
+                Picker("Drive", selection: $model.settings.driveMode) {
+                    ForEach(model.capabilities.availableDriveModes, id: \.self) { mode in
+                        Label(mode.label, systemImage: mode.symbol).tag(mode)
                     }
-                    if model.capabilities.supportsLivePhoto {
+                }
+                driveOptions
+                if model.capabilities.supportsLivePhoto {
+                    Section {
                         Toggle("Live Photo", isOn: $model.settings.livePhoto)
                     }
-                } label: {
-                    driveLabel
                 }
-                .accessibilityLabel("Drive mode")
+            } label: {
+                driveLabel
             }
+            .disabled(model.sequenceActive)
+            .accessibilityLabel("Drive mode")
+            .accessibilityValue(model.settings.driveMode.label)
 
             Button {
                 model.cycleTimer()
@@ -79,23 +83,29 @@ struct TopBar: View {
                 .foregroundStyle(model.settings.timer > 0 ? theme.accent : theme.foreground)
             }
             .accessibilityLabel("Self-timer")
+            .accessibilityValue(model.settings.timer > 0 ? "\(model.settings.timer) seconds" : "Off")
 
             Menu {
                 Section("Recall") {
                     ForEach(SettingsStore.presetSlots, id: \.self) { slot in
-                        Button("C\(slot)") { model.recallPreset(slot) }
+                        Button(model.presetTitle(slot)) { model.recallPreset(slot) }
                             .disabled(model.presets[slot] == nil)
                     }
                 }
                 Section("Save current settings as") {
                     ForEach(SettingsStore.presetSlots, id: \.self) { slot in
-                        Button("C\(slot)\(model.presets[slot] == nil ? "" : " (replace)")") { model.savePreset(slot) }
+                        Button(model.presetTitle(slot) + (model.presets[slot] == nil ? "" : " (replace)")) { model.savePreset(slot) }
                     }
                 }
             } label: {
-                Image(systemName: "square.stack.3d.up")
+                if let slot = model.activePresetSlot {
+                    TagBadge(text: "C\(slot)", highlighted: true)
+                } else {
+                    Image(systemName: "square.stack.3d.up")
+                }
             }
             .accessibilityLabel("Custom presets")
+            .accessibilityValue(model.activePresetSlot.map { model.presetTitle($0) } ?? "None active")
 
             Button {
                 model.showSettings = true
@@ -110,9 +120,45 @@ struct TopBar: View {
         .frame(height: 44)
     }
 
+    /// Quick options for the current drive mode. The rest are in Settings.
+    @ViewBuilder private var driveOptions: some View {
+        @Bindable var model = model
+        switch model.settings.driveMode {
+        case .single:
+            EmptyView()
+        case .burst:
+            Picker("Frames", selection: $model.settings.burstCount) {
+                ForEach([5, 10, 20, 30, 50], id: \.self) { Text("\($0) frames").tag($0) }
+            }
+        case .bracket:
+            Picker("Frames", selection: $model.settings.bracketCount) {
+                ForEach(model.capabilities.bracketCountOptions, id: \.self) { Text("\($0) frames").tag($0) }
+            }
+            Toggle("Merge to HDR", isOn: $model.settings.hdrMerge)
+        case .focusBracket:
+            Picker("Frames", selection: $model.settings.focusBracketCount) {
+                ForEach([3, 5, 8, 10, 15], id: \.self) { Text("\($0) frames").tag($0) }
+            }
+        case .interval:
+            Picker("Every", selection: $model.settings.intervalSeconds) {
+                ForEach(SettingsView.intervalOptions, id: \.self) { Text(ExposureMath.formatInterval($0)).tag($0) }
+            }
+            Picker("Frames", selection: $model.settings.intervalCount) {
+                ForEach(SettingsView.intervalCountOptions, id: \.self) { Text($0 == 0 ? "Until stopped" : "\($0) frames").tag($0) }
+            }
+        case .stack:
+            Picker("Merge", selection: $model.settings.stackMode) {
+                ForEach(StackMode.allCases, id: \.self) { Text($0.label).tag($0) }
+            }
+            Picker("Duration", selection: $model.settings.stackSeconds) {
+                ForEach(SettingsView.stackDurationOptions, id: \.self) { Text("\($0) s").tag($0) }
+            }
+        }
+    }
+
     @ViewBuilder private var driveLabel: some View {
-        if model.settings.driveMode == .bracket {
-            TagBadge(text: "BKT \(min(model.settings.bracketCount, model.capabilities.maxBracketCount))", highlighted: true)
+        if let badge = model.driveBadge {
+            TagBadge(text: badge, highlighted: true)
         } else {
             let live = model.settings.livePhoto && model.capabilities.allowsLivePhoto(with: model.effectiveFormat)
             Image(systemName: live ? "livephoto" : "livephoto.slash")

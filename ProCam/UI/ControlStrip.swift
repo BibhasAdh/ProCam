@@ -54,9 +54,12 @@ struct ControlChip: View {
             model.toggleAuto(kind)
         }
         .sensoryFeedback(.impact(weight: .light), trigger: isAuto) { _, _ in model.settings.haptics }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityHint("Tap to adjust. Long press to switch between auto and manual.")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(model.accessibilityName(kind))
+        .accessibilityValue(model.chipValue(kind) + (isAuto && kind != .ev ? ", auto" : ""))
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityHint("Double-tap to adjust. Use the actions to switch between auto and manual.")
+        .accessibilityAction(named: isAuto ? "Switch to manual" : "Switch to auto") { model.toggleAuto(kind) }
     }
 }
 
@@ -117,6 +120,15 @@ struct DialPanel: View {
                     Pill(title: mode.label, isOn: model.settings.focusMode == mode) { model.setFocusMode(mode) }
                         .disabled(mode == .manual && !model.capabilities.supportsManualFocus)
                 }
+                Pill(title: "∞") { model.focusAtInfinity() }
+                    .disabled(!model.capabilities.supportsManualFocus)
+                    .accessibilityLabel("Focus at infinity")
+                if model.settings.focusMode == .manual {
+                    Pill(title: model.settings.loupeZoom > 1 ? "LOUPE \(model.settings.loupeZoom)×" : "LOUPE",
+                         isOn: model.settings.loupeZoom > 1) { model.cycleLoupe() }
+                        .accessibilityLabel("Focus loupe")
+                        .accessibilityValue(model.settings.loupeZoom > 1 ? "\(model.settings.loupeZoom) times" : "Off")
+                }
             }
             Spacer(minLength: 0)
             Text(model.chipValue(kind))
@@ -127,7 +139,7 @@ struct DialPanel: View {
 
     @ViewBuilder private var meterReadout: some View {
         if model.settings.exposureMode == .manual {
-            let offset = model.deviceState.exposureOffset
+            let offset = model.meterOffset
             Text("METER \(ExposureMath.formatEV(offset))")
                 .font(.system(size: 11, weight: .semibold, design: .monospaced))
                 .foregroundStyle(abs(offset) < 0.35 ? theme.positive : theme.warning)
@@ -147,6 +159,7 @@ struct DialPanel: View {
                 majorOffset: ExposureMath.nearestIndex(of: Float(100), in: stops, logarithmic: true) % 3,
                 haptics: haptics,
                 isEnabled: model.capabilities.supportsCustomExposure,
+                accessibilityTitle: model.accessibilityName(kind),
                 label: { ExposureMath.formatISO(stops[$0]) },
                 onSelect: { model.setISO(stops[$0]) }
             )
@@ -158,6 +171,7 @@ struct DialPanel: View {
                 majorOffset: ExposureMath.nearestIndex(of: 1.0 / 125, in: stops, logarithmic: true) % 3,
                 haptics: haptics,
                 isEnabled: model.capabilities.supportsCustomExposure,
+                accessibilityTitle: model.accessibilityName(kind),
                 label: { ExposureMath.formatShutter(stops[$0]) },
                 onSelect: { model.setShutter(stops[$0]) }
             )
@@ -169,6 +183,7 @@ struct DialPanel: View {
                 majorOffset: ExposureMath.nearestIndex(of: Float(0), in: stops) % 3,
                 haptics: haptics,
                 isEnabled: model.settings.exposureMode != .manual,
+                accessibilityTitle: model.accessibilityName(kind),
                 label: { ExposureMath.formatEV(stops[$0]) },
                 onSelect: { model.setEV(stops[$0]) }
             )
@@ -180,6 +195,7 @@ struct DialPanel: View {
                 majorEvery: 5,
                 haptics: haptics,
                 isEnabled: model.capabilities.supportsManualWhiteBalance,
+                accessibilityTitle: model.accessibilityName(kind),
                 label: { "\(Int(stops[$0]))" },
                 onSelect: { model.setKelvin(stops[$0]) }
             )
@@ -191,6 +207,7 @@ struct DialPanel: View {
                 majorEvery: 10,
                 haptics: haptics,
                 isEnabled: model.capabilities.supportsManualFocus,
+                accessibilityTitle: model.accessibilityName(kind),
                 label: { $0 == steps - 1 ? "∞" : "\($0)" },
                 onSelect: { model.setLensPosition(Float($0) / Float(steps - 1)) }
             )

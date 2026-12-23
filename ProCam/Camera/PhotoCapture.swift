@@ -57,6 +57,30 @@ struct CaptureRequest {
     }
 }
 
+/// Per-shot changes a drive mode makes to the user's settings, e.g. fast processing for a
+/// burst. They apply to that capture only; the user's settings are left alone.
+struct CaptureOverrides: Sendable {
+    var format: PhotoFormat?
+    var quality: QualityMode?
+    /// One frame: no exposure bracket and no Live Photo.
+    var singleFrame = false
+    var noFlash = false
+
+    static let none = CaptureOverrides()
+
+    func applied(to settings: CameraSettings) -> CameraSettings {
+        var shot = settings
+        if let format { shot.photoFormat = format }
+        if let quality { shot.quality = quality }
+        if singleFrame {
+            shot.driveMode = .single
+            shot.livePhoto = false
+        }
+        if noFlash { shot.flash = .off }
+        return shot
+    }
+}
+
 // MARK: - Settings factory
 
 enum PhotoSettingsFactory {

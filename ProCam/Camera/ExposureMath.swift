@@ -157,6 +157,15 @@ enum ExposureMath {
         "\(Int(value.rounded()))K"
     }
 
+    /// Intervalometer spacing: "5s", "1m", "1m30s".
+    static func formatInterval(_ seconds: Double) -> String {
+        let whole = Int(seconds.rounded())
+        if whole < 60 { return "\(whole)s" }
+        let minutes = whole / 60
+        let rest = whole % 60
+        return rest == 0 ? "\(minutes)m" : "\(minutes)m\(rest)s"
+    }
+
     static func formatLensPosition(_ position: Float) -> String {
         if position >= 0.995 { return "∞" }
         if position <= 0.005 { return "MACRO" }

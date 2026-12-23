@@ -6,6 +6,7 @@ struct DiagnosticsView: View {
     @Environment(CameraModel.self) private var model
     @State private var entries: [LogEntry] = []
     @State private var previousLog: String?
+    @State private var frameRate: Double = 0
 
     var body: some View {
         List {
@@ -23,6 +24,23 @@ struct DiagnosticsView: View {
                 LabeledContent("White balance", value: "\(ExposureMath.formatKelvin(state.kelvin)) / tint \(Int(state.tint))")
                 LabeledContent("Zoom", value: String(format: "%.2f×", state.zoom))
                 LabeledContent("Mode", value: model.settings.exposureMode.rawValue)
+                LabeledContent("Metering", value: model.settings.metering.label)
+                if let meter = model.meterReading {
+                    LabeledContent("ProCam meter", value: ExposureMath.formatEV(meter))
+                }
+                LabeledContent("Device EV bias", value: ExposureMath.formatEV(state.evBias))
+                LabeledContent("Drive", value: model.settings.driveMode.label + (model.sequenceActive ? " (running)" : ""))
+                LabeledContent("Look", value: model.settings.lutName.map(LUTLibrary.displayName) ?? "None")
+                LabeledContent("Analysis frames", value: String(format: "%.0f fps", frameRate))
+            }
+            Section("System") {
+                let system = model.system
+                LabeledContent("Thermal state", value: system.thermalLabel)
+                LabeledContent("Battery", value: system.battery.map { "\(Int(($0 * 100).rounded()))%" } ?? "—")
+                LabeledContent("Free storage", value: system.freeBytes.map {
+                    ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                } ?? "—")
+                LabeledContent("App version", value: appVersion)
             }
             if let previous = previousLog {
                 Section {
@@ -60,19 +78,34 @@ struct DiagnosticsView: View {
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    entries = LogStore.shared.snapshot()
+                    refresh()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
+                .accessibilityLabel("Refresh")
                 ShareLink(item: exportText) {
                     Image(systemName: "square.and.arrow.up")
                 }
+                .accessibilityLabel("Export diagnostics")
             }
         }
         .onAppear {
-            entries = LogStore.shared.snapshot()
+            refresh()
             previousLog = LogStore.shared.previousSessionLog()
         }
+    }
+
+    private func refresh() {
+        entries = LogStore.shared.snapshot()
+        frameRate = model.engine.analysisFrameRate
+        model.refreshSystemStatus()
+    }
+
+    private var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(version) (\(build))"
     }
 
     private struct InfoLine: Identifiable {
@@ -103,6 +136,7 @@ struct DiagnosticsView: View {
             ("Flash", yesNo(c.supportsFlash)),
             ("Camera Control", yesNo(c.supportsCameraControl)),
             ("Max bracket", "\(c.maxBracketCount) frames"),
+            ("Drive modes", c.availableDriveModes.map(\.label).joined(separator: ", ")),
             ("Live Photo", yesNo(c.supportsLivePhoto)),
             ("Depth camera", yesNo(c.supportsDepthCapture)),
             ("Depth active", c.depthActive ? "Yes (\(c.semanticMatteCount) mattes\(c.supportsPortraitMatte ? " + portrait" : ""))" : "No")

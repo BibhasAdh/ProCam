@@ -32,12 +32,35 @@ struct FramingOverlay: Equatable {
     var subjectPinned = false
 }
 
+/// Battery, storage and heat, for the info HUD and warnings.
+struct SystemStatus: Equatable {
+    var battery: Float?
+    var freeBytes: Int64?
+    var thermal: ProcessInfo.ThermalState = .nominal
+
+    var isHot: Bool { thermal == .serious || thermal == .critical }
+    var isLowStorage: Bool { (freeBytes ?? .max) < 1_000_000_000 }
+    var isLowBattery: Bool { (battery ?? 1) < 0.1 }
+
+    var thermalLabel: String {
+        switch thermal {
+        case .nominal: return "Normal"
+        case .fair: return "Warm"
+        case .serious: return "Hot"
+        case .critical: return "Critical"
+        @unknown default: return "Unknown"
+        }
+    }
+}
+
 /// UI state for the camera screen. It sends setting changes to the CameraEngine and
 /// receives live device state back.
 @MainActor
 @Observable
 final class CameraModel {
     static let isRunningTests = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    static let maxRecentCaptures = 10
+    static let maxStackFrames = 400
 
     // MARK: Observed state
 
@@ -46,9 +69,12 @@ final class CameraModel {
     private(set) var capabilities = DeviceCapabilities()
     private(set) var lenses: [LensInfo] = []
     private(set) var presets: [Int: CameraSettings]
+    private(set) var presetNames: [Int: String]
     private(set) var cameraAuthorization: AVAuthorizationStatus
 
-    var selectedControl: ControlKind?
+    var selectedControl: ControlKind? {
+        didSet { if selectedControl != oldValue { updateAnalysis() } }
+    }
     var showSettings = false
     var showReview = false
 
@@ -67,8 +93,22 @@ final class CameraModel {
     private(set) var framingAssist = false
     private(set) var framing: FramingOverlay?
 
+    /// Latest peaking / zebra / false-colour overlay, histogram, waveform and loupe image.
+    private(set) var assistFrame: AssistFrame?
+    /// ProCam's own meter (center-weighted or spot), EV from middle gray.
+    private(set) var meterReading: Float?
+    /// Metering spot and loupe centre, normalized viewfinder coordinates.
+    private(set) var spotPoint = CGPoint(x: 0.5, y: 0.5)
+    /// A burst, time-lapse, focus bracket or long exposure is running.
+    private(set) var sequenceActive = false
+    private(set) var sequenceStatus: String?
+    private(set) var system = SystemStatus()
+    /// Bumped when looks are imported or deleted, so lists refresh.
+    private(set) var lookListVersion = 0
+
     let engine = CameraEngine()
     let level = LevelMonitor()
+    let lutRenderer = LUTPreviewRenderer()
 
     /// Geotag, artist and copyright. Not part of presets.
     var profile: CaptureProfile {
@@ -84,6 +124,8 @@ final class CameraModel {
     private let store: SettingsStore
     @ObservationIgnored private let location = LocationProvider()
     @ObservationIgnored private let framingAnalyzer = FramingAnalyzer()
+    @ObservationIgnored private let assistAnalyzer = AssistAnalyzer()
+    @ObservationIgnored private var activeConsumerIDs: Set<ObjectIdentifier> = []
     @ObservationIgnored private var smoothedFramingCrop: CGRect?
     /// Upright point that focus last followed the tracked subject to.
     @ObservationIgnored private var followedFocusPoint: CGPoint?
@@ -98,6 +140,10 @@ final class CameraModel {
     @ObservationIgnored private var countdownTask: Task<Void, Never>?
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var focusIndicatorTask: Task<Void, Never>?
+    @ObservationIgnored private var sequenceTask: Task<Void, Never>?
+    @ObservationIgnored private var systemTask: Task<Void, Never>?
+    @ObservationIgnored private var meteringCompensation: Float = 0
+    @ObservationIgnored private var lastCompensationChange = Date.distantPast
 
     /// The single entry point for setting changes. Changes are persisted and the affected
     /// domains are re-applied to the device. Views bind to this with `$model.settings.x`.
@@ -122,7 +168,11 @@ final class CameraModel {
                 }
             }
             if aeafLocked && !domains.isDisjoint(with: [.exposure, .focus, .lens]) { aeafLocked = false }
+            if newValue.metering != old.metering || newValue.exposureMode != old.exposureMode || domains.contains(.lens) {
+                resetMeteringCompensation()
+            }
             if !domains.isEmpty { engine.apply(newValue, domains: domains) }
+            updateAnalysis()
         }
     }
 
@@ -132,15 +182,16 @@ final class CameraModel {
         self.store = store
         self.storage = loaded
         self.presets = store.loadPresets()
+        self.presetNames = store.loadPresetNames()
         self.profile = CaptureProfile.load()
         self.cameraAuthorization = AVCaptureDevice.authorizationStatus(for: .video)
         self.lastBackLens = loaded.lens.isFront ? .wide : loaded.lens
         CapturePipeline.clearReviewCache()
         connectEngine()
         framingAnalyzer.setHandler { [weak self] result in self?.receive(framing: result) }
+        assistAnalyzer.setHandler { [weak self] frame in self?.receive(assist: frame) }
+        updateAnalysis()
     }
-
-    static let maxRecentCaptures = 10
 
     func update(_ change: (inout CameraSettings) -> Void) {
         var copy = storage
@@ -162,6 +213,8 @@ final class CameraModel {
         level.start()
         engine.start(with: storage)
         updateLocationUpdates()
+        startSystemMonitor()
+        importLockedCaptures()
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
@@ -171,7 +224,10 @@ final class CameraModel {
             engine.start(with: storage)
             level.start()
             updateLocationUpdates()
+            refreshSystemStatus()
+            importLockedCaptures()
         case .background:
+            if sequenceActive { stopSequence() }
             engine.stop()
             level.stop()
             location.stop()
@@ -191,6 +247,15 @@ final class CameraModel {
     func attach(previewLayer layer: AVCaptureVideoPreviewLayer) {
         previewLayer = layer
         updateRotationCoordinator()
+    }
+
+    private func importLockedCaptures() {
+        Task { [weak self] in
+            let count = await LockedCaptureImporter.importPending()
+            if count > 0 {
+                self?.showStatus("Imported \(count) Lock Screen photo\(count == 1 ? "" : "s")")
+            }
+        }
     }
 
     // MARK: - Engine callbacks
@@ -231,6 +296,14 @@ final class CameraModel {
             update { $0.isoAuto = false; $0.iso = value }
         case .cameraControl(.evBias(let value)):
             update { $0.evBias = value }
+        case .cameraControl(.shutter(let seconds)):
+            setShutter(seconds)
+        case .cameraControl(.lensPosition(let position)):
+            setLensPosition(position)
+        case .cameraControl(.kelvin(let kelvin)):
+            setKelvin(kelvin)
+        case .cameraControl(.lens(let index)):
+            if lenses.indices.contains(index) { selectLens(lenses[index]) }
         case .whiteBalanceMeasured(let kelvin, let tint):
             update {
                 $0.wbMode = .manual
@@ -252,11 +325,114 @@ final class CameraModel {
         if let connection = layer.connection, connection.isVideoRotationAngleSupported(angle) {
             connection.videoRotationAngle = angle
         }
+        updateAnalysis()
+    }
+
+    // MARK: - Live analysis
+
+    /// Clockwise degrees the preview turns the sensor frame by.
+    private var previewRotation: Int {
+        Int((rotationCoordinator?.videoRotationAngleForHorizonLevelPreview ?? 90).rounded())
+    }
+
+    var activeLUT: ColorLUT? {
+        storage.lutName.flatMap { LUTLibrary.load($0) }
+    }
+
+    /// The look is drawn live over the preview.
+    var showsLUTPreview: Bool {
+        storage.lutPreview && storage.lutName != nil
+    }
+
+    var isLoupeVisible: Bool {
+        storage.loupeZoom > 1 && selectedControl == .focus && storage.focusMode == .manual
+    }
+
+    /// Re-derives what the frame analysers do from the settings, and which of them need frames.
+    private func updateAnalysis() {
+        let s = storage
+        var config = AssistConfig()
+        config.peaking = s.peakingActive
+        config.peakingColor = s.peakingColor
+        config.peakingThreshold = s.peakingSensitivity.threshold
+        config.zebras = s.zebras
+        config.zebraLevel = Float(s.zebraThreshold) / 100
+        config.falseColor = s.falseColor
+        config.histogram = s.histogram
+        config.metering = s.metering
+        config.spot = spotPoint
+        config.loupeZoom = isLoupeVisible ? Double(s.loupeZoom) : 0
+        config.rotation = previewRotation
+        config.mirrored = s.lens.isFront
+        assistAnalyzer.configure(config)
+        if !config.isActive, assistFrame != nil { assistFrame = nil }
+        if s.metering == .matrix, meterReading != nil { meterReading = nil }
+
+        let lut = showsLUTPreview ? activeLUT : nil
+        lutRenderer.configure(lut: lut, rotation: previewRotation, mirrored: s.lens.isFront)
+
+        var consumers: [any FrameConsumer] = []
+        if framingAssist { consumers.append(framingAnalyzer) }
+        if config.isActive { consumers.append(assistAnalyzer) }
+        if lut != nil { consumers.append(lutRenderer) }
+        let ids = Set(consumers.map { ObjectIdentifier($0) })
+        if ids != activeConsumerIDs {
+            activeConsumerIDs = ids
+            engine.setFrameConsumers(consumers)
+        }
+    }
+
+    private func receive(assist frame: AssistFrame) {
+        guard activeConsumerIDs.contains(ObjectIdentifier(assistAnalyzer)) else { return }
+        assistFrame = frame
+        let reading = frame.meterEV.map { ($0 * 10).rounded() / 10 }
+        if reading != meterReading { meterReading = reading }
+
+        guard storage.metering != .matrix, let meter = frame.meterEV else { return }
+        switch storage.exposureMode {
+        case .auto:
+            if !aeafLocked && !sequenceActive { updateMeteringCompensation(meter: meter, measuredAt: frame.measuredAt) }
+        case .shutterPriority, .isoPriority:
+            engine.setExternalMeter(meter, measuredAt: frame.measuredAt)
+        case .manual:
+            break
+        }
+    }
+
+    /// Steers auto exposure so the spot or center-weighted area lands at the user's EV.
+    private func updateMeteringCompensation(meter: Float, measuredAt: Date) {
+        // Wait for the last change to settle in auto exposure before measuring again.
+        guard measuredAt > lastCompensationChange.addingTimeInterval(0.4) else { return }
+        guard let correction = ExposureMath.priorityCorrection(offset: meter, bias: storage.evBias,
+                                                               deadband: 1.0 / 6, damping: 0.6) else { return }
+        let next = ExposureMath.clamp(meteringCompensation + correction, -4, 4)
+        guard abs(next - meteringCompensation) > 0.02 else { return }
+        meteringCompensation = next
+        lastCompensationChange = Date()
+        engine.setMeteringCompensation(next)
+    }
+
+    private func resetMeteringCompensation() {
+        meteringCompensation = 0
+        lastCompensationChange = Date()
+        engine.setMeteringCompensation(0)
+        engine.setExternalMeter(nil, measuredAt: Date())
+    }
+
+    /// The light meter shown in manual exposure: ProCam's own when center-weighted or spot is on.
+    var meterOffset: Float {
+        if storage.metering != .matrix, let meterReading { return meterReading }
+        return deviceState.exposureOffset
     }
 
     // MARK: - Capture
 
+    /// The shutter: starts the self-timer or the drive mode, or stops whatever is running.
     func capture() {
+        if sequenceActive {
+            stopSequence()
+            return
+        }
         if countdownTask != nil {
             countdownTask?.cancel()
             countdownTask = nil
@@ -264,7 +440,7 @@ final class CameraModel {
             return
         }
         guard storage.timer > 0 else {
-            performCapture()
+            startDrive()
             return
         }
         let total = storage.timer
@@ -276,53 +452,118 @@ final class CameraModel {
             }
             self?.countdown = nil
             self?.countdownTask = nil
-            self?.performCapture()
+            self?.startDrive()
         }
     }
 
-    private func performCapture() {
-        let angle = rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
-        captureInFlight += 1
+    private func startDrive() {
+        switch storage.driveMode {
+        case .single, .bracket:
+            performCapture()
+        case .burst, .interval, .focusBracket, .stack:
+            runSequence(storage.driveMode)
+        }
+    }
+
+    private var captureAngle: CGFloat {
+        rotationCoordinator?.videoRotationAngleForHorizonLevelCapture ?? 90
+    }
+
+    private func makeMetadata() -> CaptureMetadata {
         let metadata = CaptureMetadata(geo: profile.geotag ? location.current : nil,
                                        artist: profile.artist.trimmingCharacters(in: .whitespaces),
                                        copyright: profile.copyright.trimmingCharacters(in: .whitespaces))
         if profile.geotag && metadata.geo == nil {
             Log.capture.info("Geotag on, but no recent location fix; saving without location")
         }
-        engine.capture(settings: storage, rotationAngle: angle, metadata: metadata) { [weak self] result in
-            self?.handleCapture(result)
+        return metadata
+    }
+
+    private func performCapture() {
+        captureInFlight += 1
+        let snapshot = storage
+        engine.capture(settings: storage, rotationAngle: captureAngle, metadata: makeMetadata()) { [weak self] result in
+            self?.handleCapture(result, settings: snapshot)
         }
     }
 
-    private func handleCapture(_ result: Result<[CaptureOutput], Error>) {
+    /// One shot with per-shot overrides, for the drive modes.
+    private func shoot(_ overrides: CaptureOverrides) async -> Result<[CaptureOutput], Error> {
+        let settings = storage
+        let angle = captureAngle
+        let metadata = makeMetadata()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Result<[CaptureOutput], Error>, Never>) in
+            engine.capture(settings: settings, overrides: overrides, rotationAngle: angle, metadata: metadata) { result in
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    private func handleCapture(_ result: Result<[CaptureOutput], Error>, settings shot: CameraSettings) {
         captureInFlight = max(0, captureInFlight - 1)
         switch result {
         case .success(let outputs):
             if let thumbnail = outputs.first?.thumbnail { lastThumbnail = thumbnail }
-            if outputs.count > 1 { showStatus("Bracket: \(outputs.count) frames") }
-            let tone = storage.naturalTone
-            processingCount += outputs.count
-            Task { [weak self] in
-                // Frames go one at a time, so a bracket of 48 MP RAWs doesn't develop all at once.
-                for output in outputs {
-                    var processingDone = false
-                    do {
-                        // Runs off the main actor: Natural develop, viewer image, temp file.
-                        let processed = try await CapturePipeline.process(output, tone: tone)
-                        if let review = processed.review { self?.addRecent(review) }
-                        self?.processingCount -= 1
-                        processingDone = true
-                        try await PhotoLibrarySaver.save(processed.output)
-                    } catch {
-                        if !processingDone { self?.processingCount -= 1 }
-                        Log.capture.error("Capture processing/save failed: \(error.localizedDescription)")
-                        self?.showStatus(error.localizedDescription)
-                    }
-                }
+            let isBracket = shot.driveMode == .bracket && outputs.count > 1
+            if isBracket {
+                showStatus("Bracket: \(outputs.count) frames" + (shot.hdrMerge ? " + HDR merge" : ""))
+            }
+            if isBracket && shot.hdrMerge {
+                mergeHDR(outputs, step: shot.bracketStep)
+                if shot.hdrKeepFrames { processAndSave(outputs) }
+            } else {
+                processAndSave(outputs)
             }
         case .failure(let error):
             Log.capture.error("Capture failed: \(error.localizedDescription)")
             showStatus("Capture failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Develops, applies the look, adds to the viewer and saves, one frame at a time, so a
+    /// bracket of 48 MP RAWs doesn't develop all at once.
+    private func processAndSave(_ outputs: [CaptureOutput]) {
+        guard !outputs.isEmpty else { return }
+        let tone = storage.naturalTone
+        let lut = activeLUT
+        processingCount += outputs.count
+        Task { [weak self] in
+            for output in outputs {
+                var processingDone = false
+                do {
+                    // Runs off the main actor: Natural develop, look, viewer image, temp file.
+                    let processed = try await CapturePipeline.process(output, tone: tone, lut: lut)
+                    if let review = processed.review { self?.addRecent(review) }
+                    self?.processingCount -= 1
+                    processingDone = true
+                    try await PhotoLibrarySaver.save(processed.output)
+                } catch {
+                    if !processingDone { self?.processingCount -= 1 }
+                    Log.capture.error("Capture processing/save failed: \(error.localizedDescription)")
+                    self?.showStatus(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func mergeHDR(_ outputs: [CaptureOutput], step: Float) {
+        guard let first = outputs.first else { return }
+        let biases = ExposureMath.bracketBiases(count: outputs.count, step: step)
+        processingCount += 1
+        Task { [weak self] in
+            let start = Date()
+            let merged = await Task.detached(priority: .userInitiated) {
+                HDRMerger.merge(outputs, biases: biases)
+            }.value
+            self?.processingCount -= 1
+            guard let merged else {
+                Log.capture.error("HDR merge failed")
+                self?.showStatus("HDR merge failed")
+                return
+            }
+            Log.capture.info("HDR merge of \(outputs.count) frames took \(String(format: "%.2f", Date().timeIntervalSince(start))) s")
+            self?.processAndSave([CaptureOutput(processedData: merged, rawData: nil, thumbnail: first.thumbnail, format: .heif,
+                                                zoom: first.zoom, livePhotoMovieURL: nil, geo: first.geo)])
         }
     }
 
@@ -337,6 +578,167 @@ final class CameraModel {
 
     /// The thumbnail opens the in-app viewer, or the Photos app when nothing was shot yet.
     var canReview: Bool { !recentCaptures.isEmpty }
+
+    // MARK: - Drive sequences
+
+    private func runSequence(_ mode: DriveMode) {
+        guard sequenceTask == nil else { return }
+        if mode == .focusBracket && !capabilities.supportsManualFocus {
+            showStatus("This camera can't focus manually")
+            return
+        }
+        sequenceActive = true
+        selectedControl = nil
+        UIApplication.shared.isIdleTimerDisabled = true
+        Log.capture.info("Drive sequence started: \(mode.rawValue)")
+        sequenceTask = Task { [weak self] in
+            guard let self else { return }
+            switch mode {
+            case .burst: await self.runBurst()
+            case .interval: await self.runInterval()
+            case .focusBracket: await self.runFocusBracket()
+            case .stack: await self.runStack()
+            case .single, .bracket: break
+            }
+            self.finishSequence()
+        }
+    }
+
+    func stopSequence() {
+        guard sequenceActive else { return }
+        sequenceTask?.cancel()
+        sequenceStatus = "Stopping…"
+    }
+
+    private func finishSequence() {
+        sequenceTask = nil
+        sequenceActive = false
+        sequenceStatus = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    private func runBurst() async {
+        let total = max(1, storage.burstCount)
+        let snapshot = storage
+        var taken = 0
+        while taken < total, !Task.isCancelled {
+            sequenceStatus = "Burst \(taken + 1)/\(total)"
+            captureInFlight += 1
+            let result = await shoot(CaptureOverrides(quality: .speed, singleFrame: true))
+            handleCapture(result, settings: snapshot)
+            guard case .success = result else { break }
+            taken += 1
+        }
+        showStatus("Burst: \(taken) photo\(taken == 1 ? "" : "s")")
+    }
+
+    private func runInterval() async {
+        let interval = max(1, storage.intervalSeconds)
+        let total = max(0, storage.intervalCount)
+        let snapshot = storage
+        let lockHere = storage.intervalLockExposure && !aeafLocked
+        let start = Date()
+        var shot = 0
+        while !Task.isCancelled, total == 0 || shot < total {
+            let due = start.addingTimeInterval(Double(shot) * interval)
+            while !Task.isCancelled, due.timeIntervalSinceNow > 0.05 {
+                sequenceStatus = Self.intervalStatus(shot: shot, total: total, wait: due.timeIntervalSinceNow)
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+            if Task.isCancelled { break }
+            sequenceStatus = Self.intervalStatus(shot: shot, total: total, wait: 0)
+            captureInFlight += 1
+            let result = await shoot(CaptureOverrides(singleFrame: true))
+            handleCapture(result, settings: snapshot)
+            // Lock after the first frame has metered the scene, so the rest match it.
+            if shot == 0 && lockHere { engine.setAEAFLock(true) }
+            shot += 1
+        }
+        if lockHere { engine.setAEAFLock(false) }
+        showStatus("Time-lapse: \(shot) photo\(shot == 1 ? "" : "s")")
+    }
+
+    private static func intervalStatus(shot: Int, total: Int, wait: TimeInterval) -> String {
+        let count = total == 0 ? "\(shot + 1)" : "\(shot + 1)/\(total)"
+        return wait > 0.05 ? "Interval \(count) · \(Int(wait.rounded(.up)))s" : "Interval \(count)"
+    }
+
+    private func runFocusBracket() async {
+        let snapshot = storage
+        let positions = AssistMath.focusBracketPositions(start: displayedLensPosition,
+                                                         span: storage.focusBracketSpan,
+                                                         count: storage.focusBracketCount)
+        var taken = 0
+        for (index, position) in positions.enumerated() {
+            if Task.isCancelled { break }
+            sequenceStatus = "Focus \(index + 1)/\(positions.count)"
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                engine.lockFocus(at: position) { continuation.resume() }
+            }
+            // Let a frame or two expose at the new focus before the shot.
+            try? await Task.sleep(for: .milliseconds(150))
+            captureInFlight += 1
+            let result = await shoot(CaptureOverrides(singleFrame: true))
+            handleCapture(result, settings: snapshot)
+            guard case .success = result else { break }
+            taken += 1
+        }
+        engine.apply(storage, domains: [.focus])
+        showStatus("Focus bracket: \(taken) photo\(taken == 1 ? "" : "s")")
+    }
+
+    /// Shoots frames for the chosen time and merges them into one long exposure. Exposure and
+    /// focus stay locked, so every frame matches. Merging overlaps with the next capture.
+    private func runStack() async {
+        let mode = storage.stackMode
+        let duration = Double(max(1, storage.stackSeconds))
+        let lockHere = !aeafLocked
+        if lockHere { engine.setAEAFLock(true) }
+        let stacker = FrameStacker(mode: mode)
+        let overrides = CaptureOverrides(format: .heif, quality: .speed, singleFrame: true, noFlash: true)
+        let start = Date()
+        var pending: Task<Bool, Never>?
+        var added = 0
+        var shots = 0
+        var first: CaptureOutput?
+
+        while !Task.isCancelled, shots < Self.maxStackFrames {
+            let elapsed = Date().timeIntervalSince(start)
+            if elapsed >= duration && shots >= 2 { break }
+            sequenceStatus = String(format: "%@ %.1f / %.0f s · %d", mode.shortLabel, min(elapsed, duration), duration, shots)
+            let result = await shoot(overrides)
+            guard case .success(let outputs) = result, let output = outputs.first, let data = output.processedData else {
+                if case .failure(let error) = result {
+                    Log.capture.error("Long exposure frame failed: \(error.localizedDescription)")
+                }
+                break
+            }
+            if first == nil { first = output }
+            shots += 1
+            if let previous = pending, await previous.value { added += 1 }
+            pending = Task.detached(priority: .userInitiated) { stacker.add(data) }
+        }
+        if let previous = pending, await previous.value { added += 1 }
+        if lockHere { engine.setAEAFLock(false) }
+
+        guard added >= 2, let first else {
+            showStatus("Long exposure needs at least 2 frames")
+            return
+        }
+        sequenceStatus = "Merging \(added) frames…"
+        processingCount += 1
+        let merged = await Task.detached(priority: .userInitiated) { stacker.render() }.value
+        processingCount -= 1
+        guard let merged else {
+            showStatus("Long exposure couldn't be rendered")
+            return
+        }
+        Log.capture.info("Long exposure (\(mode.rawValue)): \(added) frames over \(String(format: "%.1f", Date().timeIntervalSince(start))) s")
+        lastThumbnail = first.thumbnail ?? lastThumbnail
+        processAndSave([CaptureOutput(processedData: merged, rawData: nil, thumbnail: first.thumbnail, format: .heif,
+                                      zoom: first.zoom, livePhotoMovieURL: nil, geo: first.geo)])
+        showStatus("Long exposure: \(added) frames")
+    }
 
     // MARK: - Framing assist
 
@@ -354,11 +756,9 @@ final class CameraModel {
         framingAnalyzer.unpinSubject()
         if framingAssist {
             configureFramingAnalyzer()
-            engine.setFramingAnalyzer(framingAnalyzer)
             showStatus("Framing assist on")
-        } else {
-            engine.setFramingAnalyzer(nil)
         }
+        updateAnalysis()
     }
 
     /// Zooms to the suggested framing. Meant for when the suggestion is centred, since zoom
@@ -482,6 +882,13 @@ final class CameraModel {
         aeafLocked = false
         engine.focusAndMeter(at: devicePoint)
         showFocusIndicator(at: layerPoint)
+        let bounds = layer.bounds
+        if bounds.width > 0, bounds.height > 0 {
+            spotPoint = CGPoint(x: ExposureMath.clamp(layerPoint.x / bounds.width, 0, 1),
+                                y: ExposureMath.clamp(layerPoint.y / bounds.height, 0, 1))
+            lastCompensationChange = .distantPast
+            updateAnalysis()
+        }
         if framingAssist {
             // The tap also picks the framing subject (sensor point → upright photo point).
             let upright = FramingMath.rotate(devicePoint, clockwiseDegrees: captureRotationAngle)
@@ -613,12 +1020,23 @@ final class CameraModel {
         update { $0.focusMode = .manual; $0.lensPosition = value }
     }
 
+    /// Focus at infinity, for landscapes and stars.
+    func focusAtInfinity() {
+        setLensPosition(1)
+    }
+
     func setFocusMode(_ mode: FocusMode) {
         let current = deviceState.lensPosition
         update {
             if mode == .manual && $0.focusMode != .manual { $0.lensPosition = current }
             $0.focusMode = mode
         }
+    }
+
+    func cycleLoupe() {
+        let options = [0, 2, 4]
+        let next = options[((options.firstIndex(of: storage.loupeZoom) ?? 0) + 1) % options.count]
+        update { $0.loupeZoom = next }
     }
 
     func setWhiteBalanceMode(_ mode: WhiteBalanceMode) {
@@ -708,7 +1126,7 @@ final class CameraModel {
         case .shutter:
             return ExposureMath.formatShutter(displayedShutter)
         case .ev:
-            return ExposureMath.formatEV(storage.exposureMode == .manual ? deviceState.exposureOffset : storage.evBias)
+            return ExposureMath.formatEV(storage.exposureMode == .manual ? meterOffset : storage.evBias)
         case .whiteBalance:
             return ExposureMath.formatKelvin(displayedKelvin)
         case .focus:
@@ -716,35 +1134,114 @@ final class CameraModel {
         }
     }
 
+    /// Spoken name for a chip, e.g. "Shutter speed".
+    func accessibilityName(_ kind: ControlKind) -> String {
+        switch kind {
+        case .iso: return "ISO"
+        case .shutter: return "Shutter speed"
+        case .ev: return storage.exposureMode == .manual ? "Light meter" : "Exposure compensation"
+        case .whiteBalance: return "White balance"
+        case .focus: return "Focus"
+        }
+    }
+
     // MARK: - Top bar actions
 
+    static let timerOptions = [0, 2, 5, 10]
+
     func cycleTimer() {
-        let options = [0, 3, 10]
+        let options = Self.timerOptions
         let next = options[((options.firstIndex(of: storage.timer) ?? 0) + 1) % options.count]
         update { $0.timer = next }
     }
 
+    /// Short drive-mode badge for the top bar, or nil for single shots.
+    var driveBadge: String? {
+        let s = storage
+        switch s.driveMode {
+        case .single: return nil
+        case .burst: return "BURST \(s.burstCount)"
+        case .bracket: return "BKT \(min(s.bracketCount, capabilities.maxBracketCount))\(s.hdrMerge ? " HDR" : "")"
+        case .focusBracket: return "FOCUS \(s.focusBracketCount)"
+        case .interval: return "INT \(ExposureMath.formatInterval(s.intervalSeconds))"
+        case .stack: return "\(s.stackMode.shortLabel) \(s.stackSeconds)s"
+        }
+    }
+
+    // MARK: - Presets
+
     func savePreset(_ slot: Int) {
         presets[slot] = storage
         store.savePresets(presets)
-        showStatus("Saved to C\(slot)")
+        showStatus("Saved to \(presetTitle(slot))")
     }
 
     func recallPreset(_ slot: Int) {
         guard let preset = presets[slot] else { return }
         settings = preset
-        showStatus("Recalled C\(slot)")
+        showStatus("Recalled \(presetTitle(slot))")
     }
 
     func deletePreset(_ slot: Int) {
         presets[slot] = nil
+        presetNames[slot] = nil
         store.savePresets(presets)
+        store.savePresetNames(presetNames)
+    }
+
+    func renamePreset(_ slot: Int, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        presetNames[slot] = trimmed.isEmpty ? nil : String(trimmed.prefix(24))
+        store.savePresetNames(presetNames)
+    }
+
+    func presetTitle(_ slot: Int) -> String {
+        if let name = presetNames[slot] { return "C\(slot) · \(name)" }
+        return "C\(slot)"
+    }
+
+    /// The preset that matches the current settings exactly, if any.
+    var activePresetSlot: Int? {
+        presets.keys.sorted().first { presets[$0] == storage }
     }
 
     func resetSettings() {
         settings = CameraSettings()
         showStatus("Settings reset")
     }
+
+    // MARK: - Looks
+
+    var availableLooks: [(id: String, name: String)] {
+        _ = lookListVersion
+        return LUTLibrary.allLooks()
+    }
+
+    func selectLook(_ id: String?) {
+        update { $0.lutName = id }
+    }
+
+    func importLook(from url: URL) {
+        do {
+            let id = try LUTLibrary.importCube(from: url)
+            lookListVersion += 1
+            update { $0.lutName = id }
+            // The same id may be re-imported with new contents.
+            updateAnalysis()
+            showStatus("Look \(LUTLibrary.displayName(id)) added")
+        } catch {
+            Log.app.error("Look import failed: \(error.localizedDescription)")
+            showStatus(error.localizedDescription)
+        }
+    }
+
+    func deleteLook(_ id: String) {
+        LUTLibrary.delete(id)
+        lookListVersion += 1
+        if storage.lutName == id { update { $0.lutName = nil } }
+    }
+
+    // MARK: - Status
 
     func showStatus(_ text: String) {
         statusMessage = text
@@ -754,6 +1251,35 @@ final class CameraModel {
             guard !Task.isCancelled else { return }
             self?.statusMessage = nil
         }
+    }
+
+    private func startSystemMonitor() {
+        guard systemTask == nil else { return }
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        systemTask = Task { [weak self] in
+            while !Task.isCancelled {
+                self?.refreshSystemStatus()
+                try? await Task.sleep(for: .seconds(20))
+            }
+        }
+    }
+
+    func refreshSystemStatus() {
+        var status = SystemStatus()
+        let level = UIDevice.current.batteryLevel
+        status.battery = level >= 0 ? level : nil
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        status.freeBytes = (try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage
+        status.thermal = ProcessInfo.processInfo.thermalState
+        if status.isHot && !system.isHot {
+            Log.app.info("Thermal state: \(status.thermalLabel)")
+            showStatus("Phone is \(status.thermalLabel.lowercased()). The camera may slow down")
+        }
+        if status.isLowStorage && !system.isLowStorage {
+            showStatus("Storage is almost full")
+        }
+        if status != system { system = status }
     }
 
     // MARK: - System notifications
@@ -778,6 +1304,10 @@ final class CameraModel {
                 self?.engine.restartAfterError()
             }
         })
+        observers.append(center.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
+                                            object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refreshSystemStatus() }
+        })
 
         UIDevice.current.beginGeneratingDeviceOrientationNotifications()
         observers.append(center.addObserver(forName: UIDevice.orientationDidChangeNotification,
@@ -801,6 +1331,7 @@ final class CameraModel {
         }
         Log.camera.info("Interrupted: \(text)")
         interruptionMessage = text
+        if sequenceActive { stopSequence() }
     }
 
     /// The UI stays in portrait. Only the icons turn to follow the phone, like pro cameras do.

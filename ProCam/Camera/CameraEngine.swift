@@ -19,6 +19,11 @@ struct DeviceState: Sendable, Equatable {
 enum CameraControlChange: Sendable {
     case iso(Float)
     case evBias(Float)
+    case shutter(Double)
+    case lensPosition(Float)
+    case kelvin(Float)
+    /// Index into the lens list the engine reported.
+    case lens(Int)
 }
 
 enum EngineEvent: Sendable {
@@ -73,8 +78,14 @@ final class CameraEngine: NSObject, @unchecked Sendable {
     /// Device zoom factor that corresponds to 1× on the current lens (see LensCatalog.zoomBase).
     private var zoomBase: CGFloat = 1
     private var depthAvailable = false
-    private var framingAnalyzer: FramingAnalyzer?
-    private var framingOutput: AVCaptureVideoDataOutput?
+    private let frameHub = FrameHub()
+    private var frameConsumers: [any FrameConsumer] = []
+    private var frameOutput: AVCaptureVideoDataOutput?
+    /// Extra exposure bias from ProCam's own center-weighted or spot meter (auto exposure).
+    private var meteringCompensation: Float = 0
+    /// Latest computed meter reading, used by the priority loop instead of the system meter.
+    private var externalMeter: (value: Float, measuredAt: Date)?
+    private var lastAdjustmentLanded = Date.distantPast
 
     private var stateHandler: StateHandler?
     private var capabilitiesHandler: CapabilitiesHandler?
@@ -152,37 +163,41 @@ final class CameraEngine: NSObject, @unchecked Sendable {
         }
     }
 
-    /// Framing Assist: streams preview frames to `analyzer`, or stops (and removes the
-    /// extra output) when it's nil.
-    func setFramingAnalyzer(_ analyzer: FramingAnalyzer?) {
+    /// Live preview analysis (framing assist, viewfinder assists, look preview). The video data
+    /// output exists only while at least one consumer is set.
+    func setFrameConsumers(_ consumers: [any FrameConsumer]) {
         queue.async {
-            self.framingAnalyzer = analyzer
-            guard self.isConfigured else { return }
+            self.frameConsumers = consumers
+            self.frameHub.setConsumers(consumers)
+            guard self.isConfigured, consumers.isEmpty != (self.frameOutput == nil) else { return }
             self.session.beginConfiguration()
-            self.updateFramingOutput()
+            self.updateFrameOutput()
             self.session.commitConfiguration()
         }
     }
 
+    /// Frames per second reaching the analysis consumers, for Diagnostics.
+    var analysisFrameRate: Double { frameHub.frameRate }
+
     /// Must be called inside begin/commitConfiguration. Frames arrive unrotated (sensor
-    /// orientation) and unmirrored, the same space as metadata-output rects, so the analyzer's
+    /// orientation) and unmirrored, the same space as metadata-output rects, so the analyzers'
     /// results map straight onto the preview layer.
-    private func updateFramingOutput() {
+    private func updateFrameOutput() {
         let problem = ObjCException.catching {
-            if let analyzer = self.framingAnalyzer {
-                if self.framingOutput == nil {
+            if !self.frameConsumers.isEmpty {
+                if self.frameOutput == nil {
                     let output = AVCaptureVideoDataOutput()
                     output.alwaysDiscardsLateVideoFrames = true
                     output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
                     guard self.session.canAddOutput(output) else {
-                        Log.camera.error("Framing output can't be added to this session")
+                        Log.camera.error("Video data output can't be added to this session")
                         return
                     }
                     self.session.addOutput(output)
-                    self.framingOutput = output
+                    self.frameOutput = output
                 }
-                guard let output = self.framingOutput else { return }
-                output.setSampleBufferDelegate(analyzer, queue: analyzer.queue)
+                guard let output = self.frameOutput else { return }
+                output.setSampleBufferDelegate(self.frameHub, queue: self.frameHub.queue)
                 if let connection = output.connection(with: .video) {
                     if connection.isVideoRotationAngleSupported(0) { connection.videoRotationAngle = 0 }
                     if connection.isVideoMirroringSupported {
@@ -190,15 +205,53 @@ final class CameraEngine: NSObject, @unchecked Sendable {
                         connection.isVideoMirrored = false
                     }
                 }
-            } else if let output = self.framingOutput {
+            } else if let output = self.frameOutput {
                 output.setSampleBufferDelegate(nil, queue: nil)
                 self.session.removeOutput(output)
-                self.framingOutput = nil
+                self.frameOutput = nil
             }
         }
         if let problem {
-            Log.camera.error("Framing output rejected: \(problem)")
-            emit(.error("Framing assist isn't available right now"))
+            Log.camera.error("Video data output rejected: \(problem)")
+            emit(.error("Live analysis isn't available right now"))
+        }
+    }
+
+    /// Center-weighted or spot metering: extra bias on top of the user's EV in auto exposure.
+    func setMeteringCompensation(_ value: Float) {
+        queue.async {
+            self.meteringCompensation = value
+            guard self.settings.exposureMode == .auto, !self.aeafLocked, let device = self.device else { return }
+            self.withLockedDevice(device) { d in
+                let bias = ExposureMath.clamp(self.settings.evBias + value, d.minExposureTargetBias, d.maxExposureTargetBias)
+                d.setExposureTargetBias(bias, completionHandler: nil)
+            }
+        }
+    }
+
+    /// A computed meter reading (EV from middle gray) for the priority loop. `nil` goes back
+    /// to the system meter.
+    func setExternalMeter(_ value: Float?, measuredAt: Date) {
+        queue.async {
+            self.externalMeter = value.map { (value: $0, measuredAt: measuredAt) }
+        }
+    }
+
+    /// Locks focus at a lens position and calls back once the lens has arrived there.
+    func lockFocus(at position: Float, completion: @escaping @MainActor @Sendable () -> Void) {
+        queue.async {
+            var started = false
+            if let device = self.device, device.isLockingFocusWithCustomLensPositionSupported {
+                self.withLockedDevice(device) { d in
+                    d.setFocusModeLocked(lensPosition: ExposureMath.clamp(position, 0, 1)) { _ in
+                        Task { @MainActor in completion() }
+                    }
+                    started = true
+                }
+            }
+            if !started {
+                Task { @MainActor in completion() }
+            }
         }
     }
 
@@ -258,10 +311,11 @@ final class CameraEngine: NSObject, @unchecked Sendable {
 
     /// `settings` is the model's current state. Capture-only options (flash, drive mode,
     /// bracket) have no device domain and reach the engine only through here.
-    func capture(settings: CameraSettings, rotationAngle: CGFloat, metadata: CaptureMetadata,
-                 completion: @escaping CaptureCompletion) {
+    func capture(settings: CameraSettings, overrides: CaptureOverrides = .none, rotationAngle: CGFloat,
+                 metadata: CaptureMetadata, completion: @escaping CaptureCompletion) {
         queue.async {
             self.settings = settings
+            let shot = overrides.applied(to: settings)
             guard self.isConfigured, self.session.isRunning, let device = self.device else {
                 Task { @MainActor in completion(.failure(CameraEngineError.notRunning)) }
                 return
@@ -274,19 +328,19 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             // AVFoundation raises an exception (normally fatal) for setting combinations a given
             // phone doesn't accept. Each attempt is guarded, and a rejected request is retried
             // with fewer extras, so a bad combination costs features, not the app.
-            let request = self.makeRequest(for: device)
+            let request = self.makeRequest(for: device, settings: shot)
             var minimal = request.simplified()
             minimal.bracket = .none
             minimal.dimensions = self.dimensions(megapixels: 12, for: device)
             minimal.label = "minimal 12 MP"
             for attempt in [request, request.simplified(), minimal] {
-                if self.startCapture(attempt, device: device, metadata: metadata, completion: completion) { return }
+                if self.startCapture(attempt, settings: shot, device: device, metadata: metadata, completion: completion) { return }
             }
             Task { @MainActor in completion(.failure(CameraEngineError.captureRejected)) }
         }
     }
 
-    private func makeRequest(for device: AVCaptureDevice) -> CaptureRequest {
+    private func makeRequest(for device: AVCaptureDevice, settings: CameraSettings) -> CaptureRequest {
         let caps = makeCapabilities(for: device)
         let bracketing = settings.driveMode == .bracket && caps.maxBracketCount >= 2
         let format = bracketing ? caps.bracketFormat(for: settings.photoFormat) : caps.effectiveFormat(for: settings.photoFormat)
@@ -297,8 +351,9 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             let count = min(settings.bracketCount, caps.maxBracketCount)
             let biases = ExposureMath.bracketBiases(count: count, step: settings.bracketStep)
             if settings.exposureMode == .auto {
+                let base = settings.evBias + meteringCompensation
                 request.bracket = .autoBiases(biases.map {
-                    ExposureMath.clamp(settings.evBias + $0, device.minExposureTargetBias, device.maxExposureTargetBias)
+                    ExposureMath.clamp(base + $0, device.minExposureTargetBias, device.maxExposureTargetBias)
                 })
             } else {
                 let deviceFormat = device.activeFormat
@@ -318,7 +373,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
     }
 
     /// Starts one capture attempt. Returns false if AVFoundation rejected the settings.
-    private func startCapture(_ request: CaptureRequest, device: AVCaptureDevice,
+    private func startCapture(_ request: CaptureRequest, settings shot: CameraSettings, device: AVCaptureDevice,
                               metadata: CaptureMetadata, completion: @escaping CaptureCompletion) -> Bool {
         let events = eventHandler
         let zoom = Double(device.videoZoomFactor / zoomBase)
@@ -328,7 +383,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
         Log.capture.info("Capture attempt: \(description)")
 
         let problem = ObjCException.catching {
-            let photoSettings = PhotoSettingsFactory.make(settings: self.settings, request: request, output: self.photoOutput)
+            let photoSettings = PhotoSettingsFactory.make(settings: shot, request: request, output: self.photoOutput)
             let id = photoSettings.uniqueID
             settingsID = id
             let processor = PhotoCaptureProcessor(
@@ -418,7 +473,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             return
         }
         configureOutput()
-        updateFramingOutput()
+        updateFrameOutput()
         installCameraControls(for: camera)
         session.commitConfiguration()
 
@@ -463,7 +518,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             emit(.error(error.localizedDescription))
         }
         configureOutput()
-        updateFramingOutput()
+        updateFrameOutput()
         if let current = device { installCameraControls(for: current) }
         session.commitConfiguration()
 
@@ -562,7 +617,55 @@ final class CameraEngine: NSObject, @unchecked Sendable {
                 Task { @MainActor in handler(.cameraControl(.iso(value))) }
             }
             if session.canAddControl(iso) { session.addControl(iso) }
+
+            // Shutter speeds read as fractions, so they're a picker rather than a slider.
+            let shutterStops = ExposureMath.shutterStops(min: camera.activeFormat.minExposureDuration.seconds,
+                                                         max: camera.activeFormat.maxExposureDuration.seconds)
+            let shutter = AVCaptureIndexPicker("Shutter", symbolName: "timer",
+                                               localizedIndexTitles: shutterStops.map { ExposureMath.formatShutter($0) })
+            shutter.selectedIndex = ExposureMath.nearestIndex(of: settings.shutter, in: shutterStops, logarithmic: true)
+            shutter.setActionQueue(queue) { index in
+                guard let handler, shutterStops.indices.contains(index) else { return }
+                let seconds = shutterStops[index]
+                Task { @MainActor in handler(.cameraControl(.shutter(seconds))) }
+            }
+            if session.canAddControl(shutter) { session.addControl(shutter) }
         }
+
+        if camera.isLockingFocusWithCustomLensPositionSupported {
+            let focus = AVCaptureSlider("Focus", symbolName: "scope", in: 0...1, step: 0.01)
+            focus.value = ExposureMath.clamp(settings.lensPosition, 0, 1)
+            focus.setActionQueue(queue) { value in
+                guard let handler else { return }
+                Task { @MainActor in handler(.cameraControl(.lensPosition(value))) }
+            }
+            if session.canAddControl(focus) { session.addControl(focus) }
+        }
+
+        if camera.isLockingWhiteBalanceWithCustomDeviceGainsSupported {
+            let whiteBalance = AVCaptureSlider("White Balance", symbolName: "thermometer.medium", in: 2000...10000, step: 100)
+            whiteBalance.localizedValueFormat = "%.0fK"
+            whiteBalance.value = ExposureMath.clamp(settings.kelvin, 2000, 10000)
+            whiteBalance.setActionQueue(queue) { value in
+                guard let handler else { return }
+                Task { @MainActor in handler(.cameraControl(.kelvin(value))) }
+            }
+            if session.canAddControl(whiteBalance) { session.addControl(whiteBalance) }
+        }
+
+        if lenses.count > 1, camera.position == .back {
+            let titles = lenses.map { $0.label + "×" }
+            let lensPicker = AVCaptureIndexPicker("Lens", symbolName: "camera.aperture", localizedIndexTitles: titles)
+            let zoom = Double(camera.videoZoomFactor / zoomBase)
+            let current = lenses.indices.last { lenses[$0].lens == activeLens && lenses[$0].zoom <= zoom + 0.01 }
+            lensPicker.selectedIndex = current ?? 0
+            lensPicker.setActionQueue(queue) { index in
+                guard let handler else { return }
+                Task { @MainActor in handler(.cameraControl(.lens(index))) }
+            }
+            if session.canAddControl(lensPicker) { session.addControl(lensPicker) }
+        }
+        Log.camera.info("Camera Control: \(session.controls.count) of \(session.maxControlsCount) controls")
     }
 
     // MARK: - Device settings
@@ -597,7 +700,8 @@ final class CameraEngine: NSObject, @unchecked Sendable {
 
         if settings.exposureMode == .auto || !d.isExposureModeSupported(.custom) {
             if d.isExposureModeSupported(.continuousAutoExposure) { d.exposureMode = .continuousAutoExposure }
-            d.setExposureTargetBias(ExposureMath.clamp(settings.evBias, d.minExposureTargetBias, d.maxExposureTargetBias),
+            let bias = settings.evBias + (settings.metering == .matrix ? 0 : meteringCompensation)
+            d.setExposureTargetBias(ExposureMath.clamp(bias, d.minExposureTargetBias, d.maxExposureTargetBias),
                                     completionHandler: nil)
             if let slowest = settings.autoSlowestShutter {
                 let seconds = ExposureMath.clamp(slowest, minDuration, maxDuration)
@@ -743,7 +847,16 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             priorityCooldown -= 1
             return
         }
-        let raw = d.exposureTargetOffset
+        // ProCam's own meter when center-weighted or spot is on. Each reading is used once, and
+        // only if it was measured after the last change reached the sensor.
+        let raw: Float
+        if settings.metering != .matrix {
+            guard let meter = externalMeter, meter.measuredAt > lastAdjustmentLanded.addingTimeInterval(0.05) else { return }
+            externalMeter = nil
+            raw = meter.value
+        } else {
+            raw = d.exposureTargetOffset
+        }
         guard raw.isFinite else { return }
         let offset = smoothedOffset.map { $0 * 0.6 + raw * 0.4 } ?? raw
         smoothedOffset = offset
@@ -787,6 +900,7 @@ final class CameraEngine: NSObject, @unchecked Sendable {
             self.queue.async {
                 self.priorityPending = false
                 self.priorityCooldown = 2
+                self.lastAdjustmentLanded = Date()
             }
         }
     }

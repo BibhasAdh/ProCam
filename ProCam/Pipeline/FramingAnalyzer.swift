@@ -22,14 +22,15 @@ struct FramingResult: Sendable, Equatable {
     var pinLost = false
 }
 
-/// Framing Assist. It receives low-rate preview frames from a video data output and finds
+/// Framing Assist. It receives low-rate preview frames from the FrameHub and finds
 /// people, faces, salient objects and the horizon with Vision. FramingMath builds candidate
 /// framings, and Vision's aesthetics model scores the most promising ones against the current
 /// frame. Runs on its own utility queue; late frames are dropped while one is being analysed.
-final class FramingAnalyzer: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+final class FramingAnalyzer: NSObject, FrameConsumer, @unchecked Sendable {
     typealias ResultHandler = @MainActor @Sendable (FramingResult) -> Void
 
     let queue = DispatchQueue(label: "com.procam.framing", qos: .utility)
+    var frameQueue: DispatchQueue { queue }
 
     private let lock = NSLock()
     private var rotationAngle = 90
@@ -96,8 +97,7 @@ final class FramingAnalyzer: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
         lock.unlock()
     }
 
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    func process(_ pixelBuffer: CVPixelBuffer) {
         let now = Date()
 
         lock.lock()
@@ -326,11 +326,6 @@ final class FramingAnalyzer: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
     }
 
     private static func orientation(forClockwiseDegrees degrees: Int) -> CGImagePropertyOrientation {
-        switch ((degrees % 360) + 360) % 360 {
-        case 90: return .right
-        case 180: return .down
-        case 270: return .left
-        default: return .up
-        }
+        AssistMath.orientation(forClockwiseDegrees: degrees)
     }
 }

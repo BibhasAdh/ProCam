@@ -14,6 +14,8 @@ struct DialScrubber: View {
     var majorOffset: Int = 0
     var haptics: Bool = true
     var isEnabled: Bool = true
+    /// What VoiceOver calls the dial, e.g. "ISO".
+    var accessibilityTitle: String = ""
     let label: (Int) -> String
     let onSelect: (Int) -> Void
 
@@ -68,6 +70,18 @@ struct DialScrubber: View {
         .frame(height: 44)
         .disabled(!isEnabled)
         .opacity(isEnabled ? 1 : 0.35)
+        // VoiceOver: one adjustable element; swipe up or down to step through the stops.
+        .accessibilityElement()
+        .accessibilityLabel(accessibilityTitle)
+        .accessibilityValue(count > 0 ? label(min(max(index, 0), count - 1)) : "")
+        .accessibilityAdjustableAction { direction in
+            guard isEnabled, count > 0 else { return }
+            switch direction {
+            case .increment: if index < count - 1 { onSelect(index + 1) }
+            case .decrement: if index > 0 { onSelect(index - 1) }
+            @unknown default: break
+            }
+        }
     }
 
     private func isMajor(_ i: Int) -> Bool {

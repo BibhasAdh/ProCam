@@ -11,6 +11,7 @@ struct ReviewView: View {
 
     @State private var selection: UUID?
     @State private var showInfo = true
+    @State private var showRGB = false
 
     private var current: ReviewItem? {
         model.recentCaptures.first { $0.id == selection } ?? model.recentCaptures.first
@@ -98,6 +99,10 @@ struct ReviewView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 TagBadge(text: item.format.label, highlighted: true)
+                if let look = item.look {
+                    TagBadge(text: look.uppercased())
+                        .accessibilityLabel("Look \(look)")
+                }
                 Spacer()
                 Text(ByteCountFormatter.string(fromByteCount: Int64(item.byteCount), countStyle: .file))
                     .font(.caption.monospacedDigit())
@@ -106,18 +111,33 @@ struct ReviewView: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(theme.secondary)
             }
-            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
-                      alignment: .leading, spacing: 6) {
-                ForEach(item.info.filter { $0.id != "Format" }) { line in
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(line.id.uppercased())
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(theme.secondary)
-                        Text(line.value)
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
+            HStack(alignment: .top, spacing: 12) {
+                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)],
+                          alignment: .leading, spacing: 6) {
+                    ForEach(item.info.filter { $0.id != "Format" }) { line in
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(line.id.uppercased())
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(theme.secondary)
+                            Text(line.value)
+                                .font(.footnote.weight(.medium).monospaced())
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                        }
+                        .accessibilityElement(children: .combine)
                     }
+                }
+                if let histogram = item.histogram {
+                    VStack(spacing: 4) {
+                        HistogramView(histogram: histogram, rgb: showRGB)
+                            .frame(width: 110, height: 60)
+                            .onTapGesture { showRGB.toggle() }
+                        Text(showRGB ? "RGB" : "LUMA")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(theme.secondary)
+                    }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityHint("Switches between luminance and RGB")
                 }
             }
             Text("Saved to your library. Sharing sends the full-resolution original.")

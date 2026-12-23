@@ -192,19 +192,145 @@ enum FlashSetting: String, Codable, CaseIterable, Sendable {
 
 enum DriveMode: String, Codable, CaseIterable, Sendable {
     case single
+    /// A fixed number of frames as fast as the camera allows.
+    case burst
     /// Auto exposure bracketing: several frames at different exposures in one press.
     case bracket
+    /// Several frames, each focused a little further away, for focus stacking on a computer.
+    case focusBracket
+    /// Time-lapse: one frame every few seconds.
+    case interval
+    /// Long-exposure simulation: many frames merged into one.
+    case stack
 
     var label: String {
         switch self {
         case .single: return "Single"
-        case .bracket: return "Bracket"
+        case .burst: return "Burst"
+        case .bracket: return "Exposure bracket"
+        case .focusBracket: return "Focus bracket"
+        case .interval: return "Intervalometer"
+        case .stack: return "Long exposure"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .single: return "square"
+        case .burst: return "square.stack.3d.down.right"
+        case .bracket: return "plusminus"
+        case .focusBracket: return "scope"
+        case .interval: return "timer"
+        case .stack: return "moon.stars"
+        }
+    }
+}
+
+/// How the long-exposure frames are merged.
+enum StackMode: String, Codable, CaseIterable, Sendable {
+    /// Mean of all frames: silky water, empty streets.
+    case average
+    /// Brightest value of each pixel: light trails, star trails.
+    case lighten
+    /// Frames aligned to the first, then averaged: cleaner hand-held low light.
+    case night
+
+    var label: String {
+        switch self {
+        case .average: return "Silky (average)"
+        case .lighten: return "Light trails (lighten)"
+        case .night: return "Night (aligned average)"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .average: return "AVG"
+        case .lighten: return "TRAIL"
+        case .night: return "NIGHT"
+        }
+    }
+}
+
+enum PeakingMode: String, Codable, CaseIterable, Sendable {
+    case off, manualFocus, always
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .manualFocus: return "In manual focus"
+        case .always: return "Always"
+        }
+    }
+}
+
+enum PeakingColor: String, Codable, CaseIterable, Sendable {
+    case red, yellow, cyan, white
+
+    var label: String { rawValue.capitalized }
+
+    var rgb: (UInt8, UInt8, UInt8) {
+        switch self {
+        case .red: return (255, 40, 40)
+        case .yellow: return (255, 230, 0)
+        case .cyan: return (0, 230, 255)
+        case .white: return (255, 255, 255)
+        }
+    }
+}
+
+enum PeakingSensitivity: String, Codable, CaseIterable, Sendable {
+    case low, medium, high
+
+    var label: String { rawValue.capitalized }
+
+    /// Minimum local contrast (luma gradient over two pixels) that counts as an in-focus edge.
+    var threshold: Float {
+        switch self {
+        case .low: return 0.34
+        case .medium: return 0.24
+        case .high: return 0.16
+        }
+    }
+}
+
+enum HistogramStyle: String, Codable, CaseIterable, Sendable {
+    case off, luma, rgb, waveform
+
+    var label: String {
+        switch self {
+        case .off: return "Off"
+        case .luma: return "Luminance"
+        case .rgb: return "RGB"
+        case .waveform: return "Waveform"
+        }
+    }
+}
+
+/// iOS meters the whole frame itself. Center-weighted and spot are computed by ProCam from the
+/// preview and steer the exposure through the bias.
+enum MeteringMode: String, Codable, CaseIterable, Sendable {
+    case matrix, centerWeighted, spot
+
+    var label: String {
+        switch self {
+        case .matrix: return "Matrix (system)"
+        case .centerWeighted: return "Center-weighted"
+        case .spot: return "Spot"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .matrix: return "camera.metering.matrix"
+        case .centerWeighted: return "camera.metering.center.weighted"
+        case .spot: return "camera.metering.spot"
         }
     }
 }
 
 enum GridStyle: String, Codable, CaseIterable, Sendable {
-    case none, thirds, golden, quarters, square, crosshair
+    case none, thirds, golden, quarters, square, crosshair, diagonals
 
     var label: String {
         switch self {
@@ -214,6 +340,33 @@ enum GridStyle: String, Codable, CaseIterable, Sendable {
         case .quarters: return "4×4"
         case .square: return "Square crop"
         case .crosshair: return "Center cross"
+        case .diagonals: return "Diagonals"
+        }
+    }
+}
+
+/// Dims the viewfinder outside a target aspect ratio. Photos are still saved at full size.
+enum CropGuide: String, Codable, CaseIterable, Sendable {
+    case none, square, threeTwo, sixteenNine, panoramic
+
+    var label: String {
+        switch self {
+        case .none: return "Off"
+        case .square: return "1:1"
+        case .threeTwo: return "3:2"
+        case .sixteenNine: return "16:9"
+        case .panoramic: return "65:24"
+        }
+    }
+
+    /// Long side over short side.
+    var ratio: Double? {
+        switch self {
+        case .none: return nil
+        case .square: return 1
+        case .threeTwo: return 1.5
+        case .sixteenNine: return 16.0 / 9
+        case .panoramic: return 65.0 / 24
         }
     }
 }
@@ -260,6 +413,41 @@ struct CameraSettings: Codable, Equatable, Sendable {
     /// portrait and semantic mattes (hair, skin, teeth, glasses, sky) in HEIF captures.
     var depthCapture = false
 
+    /// Burst frame count.
+    var burstCount = 10
+    /// Intervalometer: seconds between frames, and frame count (0 = until stopped).
+    var intervalSeconds: Double = 5
+    var intervalCount = 20
+    /// Lock exposure and focus for the whole time-lapse, so frames don't flicker.
+    var intervalLockExposure = true
+    /// Focus bracket: frame count, and the lens-position distance the frames cover.
+    var focusBracketCount = 5
+    var focusBracketSpan: Float = 0.2
+    var stackMode: StackMode = .average
+    var stackSeconds = 4
+    /// Exposure bracket: also save one merged HDR image.
+    var hdrMerge = false
+    /// Exposure bracket with HDR merge: also keep the individual frames.
+    var hdrKeepFrames = true
+
+    /// Colour look (see LUTLibrary). Applied to HEIF and JPEG, never to RAW.
+    var lutName: String?
+    var lutPreview = true
+
+    var peaking: PeakingMode = .manualFocus
+    var peakingColor: PeakingColor = .red
+    var peakingSensitivity: PeakingSensitivity = .medium
+    var zebras = false
+    /// Zebra threshold, percent of full brightness.
+    var zebraThreshold = 95
+    var falseColor = false
+    var histogram: HistogramStyle = .off
+    var metering: MeteringMode = .matrix
+    /// Loupe magnification shown while focusing manually. 0 = off.
+    var loupeZoom = 2
+    var cropGuide: CropGuide = .none
+    var showInfoHUD = false
+
     var grid: GridStyle = .thirds
     var showLevel = true
     var haptics = true
@@ -280,7 +468,20 @@ struct CameraSettings: Codable, Equatable, Sendable {
         case wbMode, kelvin, tint, zoom
         case photoFormat, megapixels, quality, flash, responsiveCapture, fastCapturePrioritization, naturalTone
         case driveMode, bracketCount, bracketStep, livePhoto, depthCapture
+        case burstCount, intervalSeconds, intervalCount, intervalLockExposure, focusBracketCount, focusBracketSpan
+        case stackMode, stackSeconds, hdrMerge, hdrKeepFrames, lutName, lutPreview
+        case peaking, peakingColor, peakingSensitivity, zebras, zebraThreshold, falseColor, histogram, metering
+        case loupeZoom, cropGuide, showInfoHUD
         case grid, showLevel, haptics, timer
+    }
+
+    /// True when a focus-peaking overlay should be drawn for this focus mode.
+    var peakingActive: Bool {
+        switch peaking {
+        case .off: return false
+        case .manualFocus: return focusMode == .manual
+        case .always: return true
+        }
     }
 }
 
@@ -320,6 +521,29 @@ extension CameraSettings {
         bracketStep = value(.bracketStep, bracketStep)
         livePhoto = value(.livePhoto, livePhoto)
         depthCapture = value(.depthCapture, depthCapture)
+        burstCount = value(.burstCount, burstCount)
+        intervalSeconds = value(.intervalSeconds, intervalSeconds)
+        intervalCount = value(.intervalCount, intervalCount)
+        intervalLockExposure = value(.intervalLockExposure, intervalLockExposure)
+        focusBracketCount = value(.focusBracketCount, focusBracketCount)
+        focusBracketSpan = value(.focusBracketSpan, focusBracketSpan)
+        stackMode = value(.stackMode, stackMode)
+        stackSeconds = value(.stackSeconds, stackSeconds)
+        hdrMerge = value(.hdrMerge, hdrMerge)
+        hdrKeepFrames = value(.hdrKeepFrames, hdrKeepFrames)
+        lutName = (try? c.decodeIfPresent(String.self, forKey: .lutName)) ?? nil
+        lutPreview = value(.lutPreview, lutPreview)
+        peaking = value(.peaking, peaking)
+        peakingColor = value(.peakingColor, peakingColor)
+        peakingSensitivity = value(.peakingSensitivity, peakingSensitivity)
+        zebras = value(.zebras, zebras)
+        zebraThreshold = value(.zebraThreshold, zebraThreshold)
+        falseColor = value(.falseColor, falseColor)
+        histogram = value(.histogram, histogram)
+        metering = value(.metering, metering)
+        loupeZoom = value(.loupeZoom, loupeZoom)
+        cropGuide = value(.cropGuide, cropGuide)
+        showInfoHUD = value(.showInfoHUD, showInfoHUD)
         grid = value(.grid, grid)
         showLevel = value(.showLevel, showLevel)
         haptics = value(.haptics, haptics)
@@ -342,7 +566,8 @@ extension CameraSettings {
         }
         var domains = Set<SettingsDomain>()
         if isoAuto != old.isoAuto || iso != old.iso || shutterAuto != old.shutterAuto
-            || shutter != old.shutter || evBias != old.evBias || autoSlowestShutter != old.autoSlowestShutter {
+            || shutter != old.shutter || evBias != old.evBias || autoSlowestShutter != old.autoSlowestShutter
+            || metering != old.metering {
             domains.insert(.exposure)
         }
         if focusMode != old.focusMode || lensPosition != old.lensPosition

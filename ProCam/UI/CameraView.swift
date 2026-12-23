@@ -17,6 +17,9 @@ struct CameraView: View {
                 .padding(.top, 8)
             BottomBar()
         }
+        // The camera screen has fixed-size controls; very large text would break its layout.
+        // Settings, the viewer and Diagnostics follow the user's text size.
+        .dynamicTypeSize(...DynamicTypeSize.xxLarge)
         .background(Color.black.ignoresSafeArea())
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
@@ -49,8 +52,23 @@ struct Viewfinder: View {
                 onHardwareShutter: { model.capture() }
             )
 
+            if model.showsLUTPreview {
+                LUTPreview(renderer: model.lutRenderer)
+                    .allowsHitTesting(false)
+            }
+
+            AssistOverlayLayer()
+                .allowsHitTesting(false)
+
             GridOverlay(style: model.settings.grid)
                 .allowsHitTesting(false)
+
+            CropGuideOverlay(guide: model.settings.cropGuide)
+                .allowsHitTesting(false)
+
+            if model.settings.metering == .spot {
+                SpotMarker(point: model.spotPoint)
+            }
 
             if let framing = model.framing {
                 FramingAssistOverlay(overlay: framing)
@@ -113,6 +131,9 @@ struct Viewfinder: View {
         // Added after the gestures, so taps and drags on these controls don't reach the viewfinder.
         .overlay(alignment: .top) {
             VStack(spacing: 6) {
+                if let sequence = model.sequenceStatus {
+                    SequencePill(text: sequence)
+                }
                 if let status = model.statusMessage {
                     StatusToast(text: status)
                         .transition(.move(edge: .top).combined(with: .opacity))
@@ -122,8 +143,24 @@ struct Viewfinder: View {
                         .padding(4)
                         .background(Capsule().fill(Color.black.opacity(0.4)))
                 }
+                if let look = model.settings.lutName {
+                    TagBadge(text: LUTLibrary.displayName(look).uppercased(), highlighted: true)
+                        .padding(4)
+                        .background(Capsule().fill(Color.black.opacity(0.4)))
+                        .accessibilityLabel("Look \(LUTLibrary.displayName(look))")
+                }
             }
             .padding(.top, 10)
+        }
+        .overlay(alignment: .topLeading) {
+            AssistReadouts()
+                .padding(10)
+        }
+        .overlay(alignment: .center) {
+            if model.isLoupeVisible {
+                LoupeView()
+                    .offset(y: -40)
+            }
         }
         .overlay(alignment: .topTrailing) {
             Button {
@@ -171,46 +208,62 @@ struct Viewfinder: View {
 // MARK: - Bottom bar
 
 struct BottomBar: View {
+    static let leftHandedKey = "procam.leftHanded"
+
     @Environment(CameraModel.self) private var model
     @Environment(\.theme) private var theme
     @Environment(\.openURL) private var openURL
+    @AppStorage(BottomBar.leftHandedKey) private var leftHanded = false
 
     var body: some View {
         HStack {
-            Button {
-                if model.canReview {
-                    model.showReview = true
-                } else if let url = URL(string: "photos-redirect://") {
-                    openURL(url)
-                }
-            } label: {
-                thumbnail
-            }
-            .accessibilityLabel(model.canReview ? "View last photo" : "Open Photos")
+            // Left-handed layout swaps the viewer and camera-switch buttons.
+            if leftHanded { flipButton } else { reviewButton }
 
             Spacer()
 
-            ShutterButton(busy: model.captureInFlight > 0, timerActive: model.countdown != nil) {
+            ShutterButton(busy: model.captureInFlight > 0,
+                          timerActive: model.countdown != nil,
+                          sequenceActive: model.sequenceActive) {
                 model.capture()
             }
 
             Spacer()
 
-            Button {
-                model.flipCamera()
-            } label: {
-                Image(systemName: "arrow.triangle.2.circlepath.camera")
-                    .font(.system(size: 21, weight: .medium))
-                    .frame(width: 52, height: 52)
-                    .background(Circle().fill(theme.chipFill))
-            }
-            .rotationEffect(model.iconRotation)
-            .accessibilityLabel("Switch camera")
+            if leftHanded { reviewButton } else { flipButton }
         }
         .foregroundStyle(theme.foreground)
         .padding(.horizontal, 28)
         .padding(.vertical, 14)
         .sensoryFeedback(.impact(weight: .medium), trigger: model.shutterBlink) { _, _ in model.settings.haptics }
+    }
+
+    private var reviewButton: some View {
+        Button {
+            if model.canReview {
+                model.showReview = true
+            } else if let url = URL(string: "photos-redirect://") {
+                openURL(url)
+            }
+        } label: {
+            thumbnail
+        }
+        .accessibilityLabel(model.canReview ? "View last photo" : "Open Photos")
+        .accessibilityValue(model.processingCount > 0 ? "Processing \(model.processingCount)" : "")
+    }
+
+    private var flipButton: some View {
+        Button {
+            model.flipCamera()
+        } label: {
+            Image(systemName: "arrow.triangle.2.circlepath.camera")
+                .font(.system(size: 21, weight: .medium))
+                .frame(width: 52, height: 52)
+                .background(Circle().fill(theme.chipFill))
+        }
+        .rotationEffect(model.iconRotation)
+        .accessibilityLabel("Switch camera")
+        .disabled(model.sequenceActive)
     }
 
     @ViewBuilder private var thumbnail: some View {
@@ -242,22 +295,54 @@ struct ShutterButton: View {
     @Environment(\.theme) private var theme
     let busy: Bool
     let timerActive: Bool
+    var sequenceActive = false
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             ZStack {
                 Circle()
-                    .stroke(theme.foreground, lineWidth: 4)
+                    .stroke(sequenceActive ? Color.red : theme.foreground, lineWidth: 4)
                     .frame(width: 76, height: 76)
-                Circle()
-                    .fill(timerActive ? Color.red : theme.foreground)
-                    .frame(width: 62, height: 62)
-                    .opacity(busy ? 0.6 : 1)
+                if sequenceActive {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color.red)
+                        .frame(width: 28, height: 28)
+                } else {
+                    Circle()
+                        .fill(timerActive ? Color.red : theme.foreground)
+                        .frame(width: 62, height: 62)
+                        .opacity(busy ? 0.6 : 1)
+                }
             }
         }
         .buttonStyle(ShutterPressStyle())
-        .accessibilityLabel(timerActive ? "Cancel timer" : "Take photo")
+        .accessibilityLabel(accessibilityText)
+    }
+
+    private var accessibilityText: String {
+        if sequenceActive { return "Stop" }
+        if timerActive { return "Cancel timer" }
+        return "Take photo"
+    }
+}
+
+/// Progress of a running burst, time-lapse, focus bracket or long exposure.
+struct SequencePill: View {
+    @Environment(\.theme) private var theme
+    let text: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Circle().fill(Color.red).frame(width: 7, height: 7)
+            Text(text)
+                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+        }
+        .foregroundStyle(theme.foreground)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(Capsule().fill(Color.black.opacity(0.7)))
+        .accessibilityElement(children: .combine)
     }
 }
 

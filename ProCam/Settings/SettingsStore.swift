@@ -7,6 +7,7 @@ struct SettingsStore {
     private let defaults: UserDefaults
     private let currentKey = "procam.settings.v1"
     private let presetsKey = "procam.presets.v1"
+    private let presetNamesKey = "procam.presetNames.v1"
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -37,6 +38,21 @@ struct SettingsStore {
     func savePresets(_ presets: [Int: CameraSettings]) {
         if let data = try? JSONEncoder().encode(presets) {
             defaults.set(data, forKey: presetsKey)
+        }
+    }
+
+    /// Optional names for the preset slots, e.g. "Street" or "Night tripod".
+    func loadPresetNames() -> [Int: String] {
+        guard let data = defaults.data(forKey: presetNamesKey),
+              let names = try? JSONDecoder().decode([Int: String].self, from: data) else {
+            return [:]
+        }
+        return names
+    }
+
+    func savePresetNames(_ names: [Int: String]) {
+        if let data = try? JSONEncoder().encode(names) {
+            defaults.set(data, forKey: presetNamesKey)
         }
     }
 }

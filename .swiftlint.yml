@@ -1,6 +1,9 @@
 included:
   - ProCam
   - ProCamTests
+  - ProCamWidgets
+  - ProCamCaptureExtension
+  - Shared
 
 disabled_rules:
   - type_body_length

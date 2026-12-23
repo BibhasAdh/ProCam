@@ -47,6 +47,17 @@ struct DeviceCapabilities: Sendable, Equatable {
     var supportsPortraitMatte = false
     var semanticMatteCount = 0
 
+    /// Drive modes this camera can run.
+    var availableDriveModes: [DriveMode] {
+        DriveMode.allCases.filter { mode in
+            switch mode {
+            case .bracket: return maxBracketCount >= 2
+            case .focusBracket: return supportsManualFocus
+            case .single, .burst, .interval, .stack: return true
+            }
+        }
+    }
+
     /// Bracket frame counts the UI offers on this device.
     var bracketCountOptions: [Int] {
         [3, 5, 7, 9].filter { $0 <= maxBracketCount }
