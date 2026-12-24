@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import AVKit
 import LockedCameraCapture
 import Observation
 import SwiftUI
